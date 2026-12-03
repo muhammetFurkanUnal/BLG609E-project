@@ -1,0 +1,4 @@
+{
+  "checkpoint_path": "outputs/CHANGE_ME/checkpoints/best.pt",
+  "device": "cpu"
+}
