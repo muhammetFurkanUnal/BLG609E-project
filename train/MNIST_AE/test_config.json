@@ -1,0 +1,4 @@
+{
+  "checkpoint_path": "outputs/ae_20261207-211647/checkpoints/best.pt",
+  "device": "cpu"
+}
