@@ -1,19 +1,26 @@
-"""Train the MNIST variational autoencoder (VAE).
+"""Train the MNIST / Fashion-MNIST variational autoencoder (VAE).
 
     cd train/MNIST_VAE
-    python train.py
+    python train.py                 # one run with the settings of config.json
+
+From other code (e.g. run_sweep.py, which trains a whole grid of configurations):
+
+    from config import get_config, with_overrides
+    from train import train
+    result = train(with_overrides(get_config(), {"model.latent_dim": 16, "seed": 2}), run_dir=...)
 
 All settings are in config.json (next to this file). Relative paths in it are resolved next to
 this file, so the script also works from another directory. Every run gets its own folder:
 
-    outputs/vae_<time>/
+    outputs/vae_<dataset>_<latent_dim>d_<time>/       (or the run_dir given to train())
         config.json     the settings of this run
         train.log       the console log
         checkpoints/    last.pt (after every epoch, used to resume) and best.pt (lowest test loss)
         tensorboard/    view with:  tensorboard --logdir outputs
 
 To continue an interrupted run, set "output.resume_from" in config.json to its
-checkpoints/last.pt and run again.
+checkpoints/last.pt and run again. train(cfg, run_dir) does this by itself: if run_dir already
+holds checkpoints/last.pt, the run continues from there.
 
 Accuracy is binarized pixel accuracy: a pixel is correct when the reconstruction and the input
 are on the same side of 0.5. It measures the reconstruction, not digit recognition.
@@ -46,6 +53,8 @@ def resolve(path: Path) -> Path:
 def setup_logging(log_file: Path, append: bool) -> None:
 	"""Log to the console and to a file."""
 	logger.setLevel(logging.INFO)
+	for handler in logger.handlers:  # the log file of a previous run in the same process
+		handler.close()
 	logger.handlers.clear()
 	formatter = logging.Formatter("%(asctime)s | %(message)s", "%H:%M:%S")
 	for handler in (
@@ -113,15 +122,26 @@ def save_checkpoint(path: Path, model, optimizer, cfg: Config, epoch: int, best_
 	tmp.replace(path)
 
 
-def main() -> None:
-	cfg = get_config()
-	resume_from = resolve(cfg.output.resume_from) if cfg.output.resume_from else None
+def train(cfg: Config, run_dir: Path | None = None) -> dict:
+	"""Train one model with the settings of cfg.
 
-	# A new folder for every run, or the folder of the checkpoint that is resumed.
-	if resume_from:
+	run_dir: the folder of this run. None: a new folder inside cfg.output.output_dir, or the folder of
+	cfg.output.resume_from. If run_dir already holds checkpoints/last.pt, the run continues from it,
+	so calling train() again with the same run_dir finishes an interrupted run (and does nothing more
+	for a finished one).
+
+	Returns {"run_dir": Path, "best_test_loss": float, "epochs": int (epochs completed)}.
+	"""
+	resume_from = resolve(cfg.output.resume_from) if cfg.output.resume_from else None
+	if run_dir is not None:
+		run_dir = Path(run_dir)
+		if resume_from is None and (run_dir / "checkpoints" / "last.pt").is_file():
+			resume_from = run_dir / "checkpoints" / "last.pt"
+	elif resume_from:
 		run_dir = resume_from.resolve().parent.parent  # .../<run>/checkpoints/last.pt -> .../<run>
 	else:
-		run_dir = resolve(cfg.output.output_dir) / f"vae_{datetime.now():%Y%m%d-%H%M%S}"
+		run_dir = resolve(cfg.output.output_dir) / (
+			f"vae_{cfg.data.dataset}_{cfg.model.latent_dim}d_{datetime.now():%Y%m%d-%H%M%S}")
 	checkpoint_dir = run_dir / "checkpoints"
 	checkpoint_dir.mkdir(parents=True, exist_ok=True)
 	setup_logging(run_dir / "train.log", append=resume_from is not None)
@@ -132,7 +152,8 @@ def main() -> None:
 	np.random.seed(cfg.seed)
 	torch.manual_seed(cfg.seed)
 	device = pick_device(cfg.training.device)
-	logger.info("run dir: %s | device: %s", run_dir, device)
+	logger.info("run dir: %s | device: %s | dataset: %s | latent_dim: %d | seed: %d",
+	            run_dir, device, cfg.data.dataset, cfg.model.latent_dim, cfg.seed)
 
 	model = MNIST_VAE(cfg).to(device)
 	optimizer = torch.optim.Adam(model.parameters(), lr=cfg.training.learning_rate)
@@ -147,11 +168,11 @@ def main() -> None:
 
 	data_dir = resolve(cfg.data.data_dir)
 	train_loader = DataLoader(
-		build_dataset(data_dir, train=True), batch_size=cfg.training.batch_size,
+		build_dataset(data_dir, train=True, dataset=cfg.data.dataset), batch_size=cfg.training.batch_size,
 		shuffle=True, num_workers=cfg.data.num_workers,
 	)
 	test_loader = DataLoader(
-		build_dataset(data_dir, train=False), batch_size=cfg.training.batch_size,
+		build_dataset(data_dir, train=False, dataset=cfg.data.dataset), batch_size=cfg.training.batch_size,
 		shuffle=False, num_workers=cfg.data.num_workers,
 	)
 
@@ -182,6 +203,12 @@ def main() -> None:
 	finally:
 		writer.close()
 	logger.info("done. best test loss %.4f", best_test_loss)
+	return {"run_dir": run_dir, "best_test_loss": best_test_loss,
+	        "epochs": max(start_epoch, cfg.training.num_epochs)}
+
+
+def main() -> None:
+	train(get_config())
 
 
 if __name__ == "__main__":

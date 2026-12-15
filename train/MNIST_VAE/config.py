@@ -10,7 +10,7 @@ typos in the json files.
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
@@ -38,6 +38,7 @@ class TrainingConfig(_Section):
 class DataConfig(_Section):
     data_dir: Path  # MNIST is downloaded into <data_dir>/MNIST on first use
     num_workers: int
+    dataset: Literal["mnist", "fashion_mnist"] = "mnist"  # older checkpoints have no such key: MNIST
 
 
 class OutputConfig(_Section):
@@ -67,6 +68,39 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
 def get_config() -> Config:
     """The shared config of this folder (read once)."""
     return load_config()
+
+
+def with_overrides(cfg: Config, overrides: dict[str, Any]) -> Config:
+    """A copy of cfg with some fields replaced, given as dotted keys, e.g.
+
+        with_overrides(cfg, {"model.latent_dim": 16, "data.dataset": "fashion_mnist", "seed": 2})
+
+    The result is validated like config.json, so a misspelled key or a wrong value is an error.
+    """
+    values = cfg.model_dump(mode="json")
+    for key, value in overrides.items():
+        *sections, field = key.split(".")
+        target = values
+        for section in sections:
+            if section not in target or not isinstance(target[section], dict):
+                raise KeyError(f"unknown config section in {key!r}")
+            target = target[section]
+        if field not in target:
+            raise KeyError(f"unknown config field {key!r}")
+        target[field] = value
+    return Config.model_validate(values)
+
+
+def flatten(values: dict, prefix: str = "") -> dict[str, Any]:
+    """{"model": {"latent_dim": 2}} -> {"model.latent_dim": 2}"""
+    out = {}
+    for key, value in values.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, dict):
+            out.update(flatten(value, name + "."))
+        else:
+            out[name] = value
+    return out
 
 
 def load_test_config(path: Path = TEST_CONFIG_PATH) -> InferenceConfig:

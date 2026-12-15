@@ -78,7 +78,7 @@ def main() -> None:
 	z = torch.tensor(args.z)
 
 	# The encoded test images are only the background of the left panel.
-	data = encode_dataset(model, build_dataset(resolve(cfg.data.data_dir), train=False), device)
+	data = encode_dataset(model, build_dataset(resolve(cfg.data.data_dir), train=False, dataset=cfg.data.dataset), device)
 
 	checkpoint = resolve(load_test_config().checkpoint_path)
 	name = "_".join(f"{v:g}" for v in args.z)

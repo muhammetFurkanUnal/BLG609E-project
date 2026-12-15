@@ -132,14 +132,14 @@ if __name__ == "__main__":
 	data_dir = resolve(cfg.data.data_dir)
 
 	if cfg.model.latent_dim == 3:  # only the interactive 3D scatter, the other plots are 2D
-		test = encode_dataset(model, build_dataset(data_dir, train=False), device, keep_images=False)
+		test = encode_dataset(model, build_dataset(data_dir, train=False, dataset=cfg.data.dataset), device, keep_images=False)
 		print(f"saved {plots.save_scatter_3d(test, out_dir / 'latent_scatter_3d.html', model=model)}")
 		raise SystemExit
 	if cfg.model.latent_dim != 2:
 		raise SystemExit(f"these plots need latent_dim=2 (or 3), the checkpoint has {cfg.model.latent_dim}")
 
-	train = encode_dataset(model, build_dataset(data_dir, train=True), device, keep_images=False)
-	test = encode_dataset(model, build_dataset(data_dir, train=False), device)
+	train = encode_dataset(model, build_dataset(data_dir, train=True, dataset=cfg.data.dataset), device, keep_images=False)
+	test = encode_dataset(model, build_dataset(data_dir, train=False, dataset=cfg.data.dataset), device)
 	print(f"encoded {len(train['codes'])} training and {len(test['codes'])} test images")
 
 	n = GRID["n"]

@@ -13,7 +13,8 @@
   },
   "data": {
     "data_dir": "../../data",
-    "num_workers": 0
+    "num_workers": 0,
+    "dataset": "mnist"
   },
   "output": {
     "output_dir": "outputs",

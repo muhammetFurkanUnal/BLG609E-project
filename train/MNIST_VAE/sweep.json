@@ -1,0 +1,17 @@
+{
+  "name": "gauss_prior",
+  "output_dir": "outputs/sweep_gauss_prior",
+  "run_name": "{data.dataset}_d{model.latent_dim}_s{seed}",
+  "grid": {
+    "data.dataset": ["mnist", "fashion_mnist"],
+    "model.latent_dim": [2, 16],
+    "seed": [1, 2, 3]
+  },
+  "overrides": {},
+  "analysis": {
+    "checkpoint": "best",
+    "m": 20000,
+    "seed": 0,
+    "checks": "quick"
+  }
+}

@@ -7,28 +7,38 @@ Works for 2 and 3 latent dimensions (the checkpoint of test_config.json decides)
 outputs/<run>/analysis/<best|last>/holes/: holes.json, holes.png and, for 3D, holes_3d.html.
 
 For every image x_n the encoder gives a Gaussian posterior q(z|x_n) = N(mu_n, diag(sigma_n^2)).
-Averaged over N' held-out images this is the aggregate posterior, an exact mixture of N' Gaussians:
+Averaged over the N TRAINING images this is the aggregate posterior of equation (3) of the proposal
+(Hoffman & Johnson, 2016), an exact mixture of N Gaussians:
 
-    q_hat(z) = (1/N') sum_n q(z | x_n)
+    q_N(z) = (1/N) sum_n q(z | x_n)
 
-ELBO surgery (Hoffman & Johnson, 2016) splits the average KL term in two:
+ELBO surgery splits the average KL term of the training set in two:
 
-    mean_n KL(q(z|x_n) || p(z))  =  I(n; z)  +  KL(q_hat(z) || p(z))
+    mean_n KL(q(z|x_n) || p(z))  =  I(n; z)  +  KL(q_N(z) || p(z))
     average KL                      mutual         mismatch
                                     information
 
-    I(n; z) is computed as the difference (average KL - mismatch) and is bounded by log N'.
-    mismatch   = E_{z ~ q_hat}[log q_hat(z) - log p(z)]
-    reverse KL = E_{z ~ p}    [log p(z) - log q_hat(z)]   (more sensitive to holes)
+The identity is exact when all three terms use the same set of images and the mismatch is estimated
+with samples from q_N evaluated under q_N itself (the sample's own component included). The only
+uncertainty is then Monte Carlo noise. I(n; z) is computed as average KL - mismatch, bounded by log N.
 
-A hole is a region the prior covers but the encoder never uses, H = {z : log q_hat(z) < tau}:
+    mismatch   = E_{z ~ q_N}[log q_N(z) - log p(z)]
+    reverse KL = E_{z ~ p}  [log p(z) - log q_N(z)]   (more sensitive to holes)
 
-    hole rate  HR = P_{z ~ p}[ log q_hat(z) < tau ]
+A hole is a region the prior covers but the encoder never uses, H = {z : log q_N(z) < tau}:
 
-tau is calibrated on data that does not build q_hat: the held-out set is split into two disjoint
-parts, A builds q_hat and B calibrates tau. For every image of B one z is sampled from q(z|x) and
-tau is the 1st percentile of log q_hat(z). A perfect prior (p = the true aggregate posterior) would
-then give HR = 1%.
+    hole rate  HR = P_{z ~ p}[ log q_N(z) < tau ]
+
+tau answers "how sparse is the spot where an unseen image lands?": for every TEST image one z is
+sampled from q(z|x) and tau is the 1st percentile of log q_N(z). The test images are disjoint from
+the training images that build q_N, so HR and mismatch share the same q_N (as H1 needs) and tau is
+not inflated by an image scoring itself.
+
+Secondary quantities (for interpretation, not the primary result):
+    leave-one-out mismatch   the same samples, each evaluated without its own component: removes the
+                             small-scale "each image sits in its own narrow cloud" part of the mismatch
+    I / log N                close to 1 means that small-scale part dominates (expected for large d)
+    held-out decomposition   average KL, mismatch and I with q built from the test set instead
 
 The prior is a parameter: any object with .sample((M,)) and .log_prob(z) works (standard normal,
 Student-t, mixture of Gaussians, VampPrior ...).
@@ -175,26 +185,62 @@ def mean_kl_closed_form(mu: torch.Tensor, logvar: torch.Tensor) -> float:
 
 
 @torch.no_grad()
-def mismatch_kl(prior: Distribution, mu_a, logvar_a, m: int, generator: torch.Generator):
+def mismatch_kl(prior: Distribution, mu_a, logvar_a, m: int, generator: torch.Generator,
+                leave_one_out: bool = False) -> dict:
 	"""KL(q_hat || p) = E_{z ~ q_hat}[log q_hat(z) - log p(z)], Monte Carlo with M samples from q_hat.
 
-	Returns (estimate, standard error).
+	Each sample is evaluated under the full mixture, its own component included: this is the exact
+	definition of the mismatch of equation (3). Returns {"kl", "se"}; with leave_one_out also
+	{"loo", "loo_se"}: the same samples evaluated without their own component.
 	"""
-	z, _ = sample_q_hat(mu_a, logvar_a, m, generator)
-	values = log_q_hat(z, mu_a, logvar_a) - prior.log_prob(z)
-	return values.mean().item(), (values.std() / math.sqrt(m)).item()
+	z, component = sample_q_hat(mu_a, logvar_a, m, generator)
+	log_p = prior.log_prob(z)
+	values = log_q_hat(z, mu_a, logvar_a) - log_p
+	out = {"kl": values.mean().item(), "se": (values.std() / math.sqrt(m)).item()}
+	if leave_one_out:
+		loo = log_q_hat(z, mu_a, logvar_a, exclude=component) - log_p
+		out.update({"loo": loo.mean().item(), "loo_se": (loo.std() / math.sqrt(m)).item()})
+	return out
 
 
 @torch.no_grad()
-def mutual_information_direct(mu, logvar, samples_per_image: int, generator: torch.Generator) -> float:
+def mutual_information_direct(mu, logvar, samples_per_image: int, generator: torch.Generator,
+                              max_images: int = 5000) -> float:
 	"""I(n; z) = mean_n E_{z ~ q(z|x_n)}[log q(z|x_n) - log q_hat(z)], estimated directly.
 
 	Not needed for the result (which is average KL - mismatch); it checks the ELBO decomposition.
+	The outer mean uses at most `max_images` random images (q_hat always uses all of them), which keeps
+	the cost low for the training set.
 	"""
-	mu_k, logvar_k = mu.repeat(samples_per_image, 1), logvar.repeat(samples_per_image, 1)
+	images = mu
+	if len(mu) > max_images:
+		keep = torch.randperm(len(mu), generator=generator)[:max_images]
+		images, image_logvar = mu[keep], logvar[keep]
+	else:
+		image_logvar = logvar
+	mu_k, logvar_k = images.repeat(samples_per_image, 1), image_logvar.repeat(samples_per_image, 1)
 	z = sample_gaussians(mu_k, logvar_k, generator)
 	log_q = (-0.5 * ((z - mu_k) ** 2 / logvar_k.exp() + logvar_k + LOG_2PI)).sum(-1)
 	return (log_q - log_q_hat(z, mu, logvar)).mean().item()
+
+
+@torch.no_grad()
+def kl_decomposition(prior: Distribution, mu, logvar, m: int, kl_samples: int, generator: torch.Generator,
+                     closed_form_kl: bool = False) -> dict:
+	"""Equation (3) on one set of images: average KL, mismatch (same set) and I = average KL - mismatch."""
+	average_kl, average_kl_se = mean_kl_monte_carlo(prior, mu, logvar, kl_samples, generator)
+	mismatch = mismatch_kl(prior, mu, logvar, m, generator)
+	out = {
+		"n_images": len(mu), "average_kl_mc": average_kl, "average_kl_mc_se": average_kl_se,
+		"mismatch_kl": mismatch["kl"], "mismatch_kl_se": mismatch["se"],
+		"mutual_information": average_kl - mismatch["kl"],
+		"mutual_information_se": math.hypot(average_kl_se, mismatch["se"]),
+		"log_n_components": math.log(len(mu)),
+	}
+	out["mi_over_log_n"] = out["mutual_information"] / out["log_n_components"]
+	if closed_form_kl:
+		out["average_kl_closed_form"] = mean_kl_closed_form(mu, logvar)
+	return out
 
 
 @torch.no_grad()
@@ -240,9 +286,12 @@ def grid_hole_rate(prior: Distribution, mu_a, logvar_a, tau: float, half_width: 
 @torch.no_grad()
 def analyze_holes(prior: Distribution, mu_a, logvar_a, mu_b, logvar_b, m: int = 20000, seed: int = 0,
                   quantile: float = 0.01, kl_samples: int = 16, grid_points: int = 400,
-                  grid_half_width: float = 6.0, closed_form_kl: bool = False, prior_name: str = "") -> tuple[dict, dict]:
-	"""All metrics for one prior. A builds q_hat (and the KL terms), B calibrates tau.
+                  grid_half_width: float = 6.0, closed_form_kl: bool = False, prior_name: str = "",
+                  set_names: tuple[str, str] = ("A", "B"), heldout_decomposition: bool = False) -> tuple[dict, dict]:
+	"""All metrics for one prior. A builds q_hat and the KL terms of equation (3), B calibrates tau.
 
+	For the VAE analysis A is the training set and B the test set (set_names records this in the
+	results). heldout_decomposition: also compute equation (3) with q built from B (the held-out version).
 	Returns (results, artifacts): results is JSON-serialisable, artifacts holds the arrays for plotting.
 	closed_form_kl: also compare the Monte Carlo average KL with the closed form (standard normal prior only).
 	"""
@@ -252,22 +301,27 @@ def analyze_holes(prior: Distribution, mu_a, logvar_a, mu_b, logvar_b, m: int = 
 
 	holes = hole_rate_and_reverse_kl(prior, mu_a, logvar_a, tau, m, seed)
 	average_kl, average_kl_se = mean_kl_monte_carlo(prior, mu_a, logvar_a, kl_samples, generator)
-	mismatch, mismatch_se = mismatch_kl(prior, mu_a, logvar_a, m, generator)
-	mi = average_kl - mismatch
+	mismatch = mismatch_kl(prior, mu_a, logvar_a, m, generator, leave_one_out=True)
+	mi = average_kl - mismatch["kl"]
 
 	results = {
 		"prior": prior_name or type(prior).__name__, "seed": seed, "num_prior_samples": m,
+		"q_hat_set": set_names[0], "tau_set": set_names[1],
 		"n_components_A": n_a, "n_calibration_B": len(mu_b), "tau_quantile": quantile, "tau": tau,
 		"hole_rate_mc": holes["hr"], "hole_rate_mc_se": holes["hr_se"],
 		"average_kl_mc": average_kl, "average_kl_mc_se": average_kl_se,
-		"mismatch_kl": mismatch, "mismatch_kl_se": mismatch_se,
-		"mutual_information": mi, "mutual_information_se": math.hypot(average_kl_se, mismatch_se),
+		"mismatch_kl": mismatch["kl"], "mismatch_kl_se": mismatch["se"],
+		"mismatch_kl_leave_one_out": mismatch["loo"], "mismatch_kl_leave_one_out_se": mismatch["loo_se"],
+		"mutual_information": mi, "mutual_information_se": math.hypot(average_kl_se, mismatch["se"]),
 		"mutual_information_direct": mutual_information_direct(mu_a, logvar_a, 4, generator),
-		"log_n_components": math.log(n_a),
+		"log_n_components": math.log(n_a), "mi_over_log_n": mi / math.log(n_a),
 		"reverse_kl": holes["reverse_kl"], "reverse_kl_se": holes["reverse_kl_se"],
 	}
 	if closed_form_kl:
 		results["average_kl_closed_form"] = mean_kl_closed_form(mu_a, logvar_a)
+	if heldout_decomposition:
+		results["heldout"] = {"set": set_names[1], **kl_decomposition(
+			prior, mu_b, logvar_b, m, kl_samples, generator, closed_form_kl)}
 
 	artifacts = {"tau_values": tau_values, "prior_samples": holes["z"], "hole": holes["hole"]}
 	if mu_a.shape[1] in (2, 3) and grid_points > 0:
@@ -334,10 +388,12 @@ def check_synthetic(prior: Distribution, n: int, seed: int, m: int, grid_points:
 
 @torch.no_grad()
 def check_stability(prior: Distribution, mu_a, logvar_a, mu_b, logvar_b, quantile: float,
-                    seeds=(0, 1, 2), m_values=(2000, 5000, 20000, 50000), n_values=(500, 1000, 2500)) -> dict:
+                    seeds=(0, 1, 2), m_values=(2000, 5000, 20000, 50000), n_values=(1000, 2500, 10000)) -> dict:
 	"""Test 3: HR and mismatch for different M (number of prior samples) and N' (components of q_hat).
 
-	Each setting is repeated with several seeds (mean +- std). tau is recalibrated for every N'.
+	The N' rows use random subsets of A (the training set) and show how much the mismatch of
+	equation (3) depends on the number of images; the leave-one-out mismatch is listed next to it.
+	Each setting is repeated with several seeds (mean +- std). tau is recalibrated (on B) for every N'.
 	"""
 	rows = {"M": [], "N": []}
 	generator = make_generator(123)
@@ -346,20 +402,24 @@ def check_stability(prior: Distribution, mu_a, logvar_a, mu_b, logvar_b, quantil
 		hr, mm = [], []
 		for seed in seeds:
 			hr.append(hole_rate_and_reverse_kl(prior, mu_a, logvar_a, tau, m, seed)["hr"])
-			mm.append(mismatch_kl(prior, mu_a, logvar_a, m, make_generator(seed))[0])
+			mm.append(mismatch_kl(prior, mu_a, logvar_a, m, make_generator(seed))["kl"])
 		rows["M"].append({"M": m, "N_prime": len(mu_a), "hr_mean": float(torch.tensor(hr).mean()),
 		                  "hr_std": float(torch.tensor(hr).std()), "mismatch_mean": float(torch.tensor(mm).mean()),
 		                  "mismatch_std": float(torch.tensor(mm).std())})
-	for n_sub in (*n_values, len(mu_a)):
-		hr, mm = [], []
+	for n_sub in (*[n for n in n_values if n < len(mu_a)], len(mu_a)):
+		hr, mm, loo = [], [], []
 		for seed in seeds:
 			subset = torch.randperm(len(mu_a), generator=make_generator(seed))[:n_sub]
 			sub_tau, _ = calibrate_tau(mu_a[subset], logvar_a[subset], mu_b, logvar_b, quantile, make_generator(seed))
 			hr.append(hole_rate_and_reverse_kl(prior, mu_a[subset], logvar_a[subset], sub_tau, 20000, seed)["hr"])
-			mm.append(mismatch_kl(prior, mu_a[subset], logvar_a[subset], 20000, make_generator(seed))[0])
+			mismatch = mismatch_kl(prior, mu_a[subset], logvar_a[subset], 20000, make_generator(seed), leave_one_out=True)
+			mm.append(mismatch["kl"])
+			loo.append(mismatch["loo"])
 		rows["N"].append({"M": 20000, "N_prime": n_sub, "hr_mean": float(torch.tensor(hr).mean()),
 		                  "hr_std": float(torch.tensor(hr).std()), "mismatch_mean": float(torch.tensor(mm).mean()),
-		                  "mismatch_std": float(torch.tensor(mm).std())})
+		                  "mismatch_std": float(torch.tensor(mm).std()),
+		                  "mismatch_loo_mean": float(torch.tensor(loo).mean()),
+		                  "mismatch_loo_std": float(torch.tensor(loo).std())})
 	return rows
 
 
@@ -371,7 +431,8 @@ def sanity_checks(prior: Distribution, mu_a, logvar_a, mu_b, logvar_b, results: 
 	# 1) baseline: samples from q_hat itself
 	baseline = check_baseline(mu_a, logvar_a, results["tau"], results["num_prior_samples"], seed)
 	checks["baseline"] = baseline
-	print(f"1. baseline (samples from q_hat instead of the prior, expected about {quantile:.0%}):\n"
+	print(f"1. baseline (samples from q_hat instead of the prior, expected about {quantile:.0%}; with q_hat from the\n"
+	      f"   training set and tau from the test set, a gap to {quantile:.0%} also reflects train/test differences):\n"
 	      f"     literal (evaluated under the mixture they came from): HR = {baseline['hr_literal']:.2%}\n"
 	      f"     leave-one-out (own component removed):                HR = {baseline['hr_leave_one_out']:.2%}")
 
@@ -390,11 +451,14 @@ def sanity_checks(prior: Distribution, mu_a, logvar_a, mu_b, logvar_b, results: 
 	stability = check_stability(prior, mu_a, logvar_a, mu_b, logvar_b, quantile)
 	checks["stability"] = stability
 	print("3. stability (3 seeds each, mean +- std):")
-	for key, label in (("M", "different M (N' fixed)"), ("N", "different N' (M = 20000, tau recalibrated)")):
+	for key, label in (("M", "different M (N' fixed)"),
+	                   ("N", "different N' = random subsets of the q_hat set (M = 20000, tau recalibrated)")):
 		print(f"     {label}:")
 		for row in stability[key]:
-			print(f"       M={row['M']:>6} N'={row['N_prime']:>5}: HR = {row['hr_mean']:.2%} +- {row['hr_std']:.2%}, "
-			      f"mismatch = {row['mismatch_mean']:.3f} +- {row['mismatch_std']:.3f}")
+			loo = (f", leave-one-out = {row['mismatch_loo_mean']:.3f} +- {row['mismatch_loo_std']:.3f}"
+			       if "mismatch_loo_mean" in row else "")
+			print(f"       M={row['M']:>6} N'={row['N_prime']:>6}: HR = {row['hr_mean']:.2%} +- {row['hr_std']:.2%}, "
+			      f"mismatch = {row['mismatch_mean']:.3f} +- {row['mismatch_std']:.3f}{loo}")
 
 	# 4) mutual information bound
 	mi, se, bound = results["mutual_information"], results["mutual_information_se"], results["log_n_components"]
@@ -438,10 +502,11 @@ def plot_holes(results: dict, artifacts: dict, data_codes: torch.Tensor, out_pat
 	left.legend(handles=[Line2D([], [], color="red", linewidth=2, label=f"hole boundary: log q_hat = tau = {tau:.2f}"),
 	                     Line2D([], [], color="white", linewidth=1.2, label="prior: regions with 39% / 86% / 99% mass")],
 	            loc="lower center", bbox_to_anchor=(0.5, -0.16), fontsize=8, facecolor="0.4", labelcolor="white")
-	left.set_title("log density of the aggregate posterior q_hat")
+	left.set_title(f"log density of the aggregate posterior q_hat ({results.get('q_hat_set', 'A')} set)")
 
 	z, hole = artifacts["prior_samples"].numpy(), artifacts["hole"].numpy()
-	right.scatter(data_codes[:, 0], data_codes[:, 1], s=2, color="0.6", alpha=0.5, linewidths=0, label="held-out data codes (mu)")
+	right.scatter(data_codes[:, 0], data_codes[:, 1], s=2, color="0.6", alpha=0.5, linewidths=0,
+	              label=f"{results.get('tau_set', 'held-out')} data codes (mu)")
 	right.scatter(z[~hole, 0], z[~hole, 1], s=2, color="tab:blue", alpha=0.35, linewidths=0, label="prior samples: covered")
 	right.scatter(z[hole, 0], z[hole, 1], s=2, color="red", alpha=0.6, linewidths=0, label="prior samples: in a hole")
 	right.legend(loc="lower center", bbox_to_anchor=(0.5, -0.16), ncol=3, fontsize=8, markerscale=5)
@@ -571,28 +636,35 @@ def save_holes_3d(results: dict, artifacts: dict, data_codes: torch.Tensor, out_
 def print_summary(results: dict) -> None:
 	r = results
 	print("=== hole analysis ===")
-	print(f"prior: {r['prior']} | A (builds q_hat): N' = {r['n_components_A']} | B (calibrates tau): {r['n_calibration_B']} "
-	      f"| M = {r['num_prior_samples']} | seed {r['seed']}")
-	print(f"tau (1st percentile of log q_hat on B samples) = {r['tau']:.3f}")
+	print(f"prior: {r['prior']} | q_hat built from the {r['q_hat_set']} set: N = {r['n_components_A']} | tau calibrated on "
+	      f"the {r['tau_set']} set: {r['n_calibration_B']} images | M = {r['num_prior_samples']} | seed {r['seed']}")
+	print(f"tau (1st percentile of log q_hat on {r['tau_set']} samples) = {r['tau']:.3f}")
 	print(f"hole rate  HR: Monte Carlo {r['hole_rate_mc']:.2%} +- {r['hole_rate_mc_se']:.2%} | "
 	      f"grid {r['hole_rate_grid']:.2%} (grid covers {r['grid_prior_mass']:.4%} of the prior mass)")
 	closed = f" | closed form {r['average_kl_closed_form']:.3f}" if "average_kl_closed_form" in r else ""
 	print(f"average KL (Monte Carlo) = {r['average_kl_mc']:.3f} +- {r['average_kl_mc_se']:.3f}{closed}")
-	print(f"mismatch KL(q_hat || p)  = {r['mismatch_kl']:.3f} +- {r['mismatch_kl_se']:.3f}")
+	print(f"mismatch KL(q_hat || p)  = {r['mismatch_kl']:.3f} +- {r['mismatch_kl_se']:.3f}   <- equation (3), primary")
 	print(f"mutual information I(n; z) = average KL - mismatch = {r['mutual_information']:.3f} +- "
-	      f"{r['mutual_information_se']:.3f} (bound log N' = {r['log_n_components']:.3f}; direct estimate "
-	      f"{r['mutual_information_direct']:.3f})")
+	      f"{r['mutual_information_se']:.3f} (bound log N = {r['log_n_components']:.3f}, I / log N = "
+	      f"{r['mi_over_log_n']:.2f}; direct estimate {r['mutual_information_direct']:.3f})")
 	print(f"reverse KL(p || q_hat)   = {r['reverse_kl']:.3f} +- {r['reverse_kl_se']:.3f}")
+	print(f"secondary: leave-one-out mismatch = {r['mismatch_kl_leave_one_out']:.3f} +- "
+	      f"{r['mismatch_kl_leave_one_out_se']:.3f} (own component removed; difference "
+	      f"{r['mismatch_kl'] - r['mismatch_kl_leave_one_out']:+.3f} = small-scale part)")
+	if "heldout" in r:
+		h = r["heldout"]
+		print(f"secondary: equation (3) on the {h['set']} set (N = {h['n_images']}): average KL {h['average_kl_mc']:.3f}, "
+		      f"mismatch {h['mismatch_kl']:.3f} +- {h['mismatch_kl_se']:.3f}, I {h['mutual_information']:.3f} "
+		      f"(I / log N = {h['mi_over_log_n']:.2f})")
 
 
 def parse_args() -> argparse.Namespace:
 	parser = argparse.ArgumentParser(description="Hole rate, mismatch and mutual information of the trained VAE.")
 	parser.add_argument("--m", type=int, default=20000, help="number of prior samples M (default 20000)")
 	parser.add_argument("--seed", type=int, default=0)
-	parser.add_argument("--quantile", type=float, default=0.01, help="tau is this percentile of log q_hat on B")
-	parser.add_argument("--calibration-fraction", type=float, default=0.5, help="share of the held-out set used as B")
+	parser.add_argument("--quantile", type=float, default=0.01, help="tau is this percentile of log q_hat on the test set")
 	parser.add_argument("--grid-points", type=int, default=None,
-	                    help="grid cells per axis for the grid integral (default 400 in 2D, 100 in 3D)")
+	                    help="grid cells per axis for the grid integral (default 400 in 2D, 60 in 3D)")
 	parser.add_argument("--grid-half-width", type=float, default=6.0, help="the grid covers [-w, w] on every axis")
 	parser.add_argument("--no-checks", action="store_true", help="skip the sanity checks")
 	return parser.parse_args()
@@ -605,26 +677,29 @@ def main() -> None:
 	dims = cfg.model.latent_dim
 	if dims not in (2, 3):
 		raise SystemExit(f"the hole analysis needs latent_dim=2 or 3, the checkpoint has {dims}")
-	grid_points = args.grid_points if args.grid_points is not None else (400 if dims == 2 else 100)
+	grid_points = args.grid_points if args.grid_points is not None else (400 if dims == 2 else 60)
 	checkpoint = resolve(load_test_config().checkpoint_path)
 	out_dir = analysis_dir(checkpoint) / "holes"
 	print(f"VAE: {checkpoint}")
 
-	# The held-out set is the MNIST test set (there is no separate validation set).
-	data = encode_dataset(model, build_dataset(resolve(cfg.data.data_dir), train=False, classes=cfg.data.classes), device, keep_images=False)
-	mu, logvar = data["codes"], data["logvar"]  # posterior means and log-variances, (N, latent_dim)
-	idx_a, idx_b = split_ab(len(mu), args.calibration_fraction, args.seed)
+	# q_hat (and equation (3)) uses the training set, tau the test set (disjoint, never seen in training).
+	data_dir = resolve(cfg.data.data_dir)
+	train = encode_dataset(model, build_dataset(data_dir, train=True, classes=cfg.data.classes), device, keep_images=False)
+	test = encode_dataset(model, build_dataset(data_dir, train=False, classes=cfg.data.classes), device, keep_images=False)
+	mu_train, logvar_train = train["codes"], train["logvar"]  # posterior means and log-variances, (N, latent_dim)
+	mu, logvar = test["codes"], test["logvar"]
+	print(f"encoded {len(mu_train)} training images (q_hat) and {len(mu)} test images (tau)")
 	prior = standard_normal_prior(cfg.model.latent_dim)
 
 	results, artifacts = analyze_holes(
-		prior, mu[idx_a], logvar[idx_a], mu[idx_b], logvar[idx_b], m=args.m, seed=args.seed, quantile=args.quantile,
+		prior, mu_train, logvar_train, mu, logvar, m=args.m, seed=args.seed, quantile=args.quantile,
 		grid_points=grid_points, grid_half_width=args.grid_half_width, closed_form_kl=True,
-		prior_name="standard_normal")
+		prior_name="standard_normal", set_names=("train", "test"), heldout_decomposition=True)
 	print_summary(results)
 
 	report = {"checkpoint": str(checkpoint), "results": results}
 	if not args.no_checks:
-		report["sanity_checks"] = sanity_checks(prior, mu[idx_a], logvar[idx_a], mu[idx_b], logvar[idx_b],
+		report["sanity_checks"] = sanity_checks(prior, mu_train, logvar_train, mu, logvar,
 		                                        results, args.quantile, args.seed)
 
 	out_dir.mkdir(parents=True, exist_ok=True)
