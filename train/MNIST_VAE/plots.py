@@ -22,7 +22,20 @@ from matplotlib.patches import Circle, Ellipse
 
 from model import IMAGE_SIZE
 
-CMAP = plt.get_cmap("tab10")  # one colour per digit
+CMAP = plt.get_cmap("tab10")  # one colour per class
+
+FASHION_MNIST_CLASSES = ["T-shirt/top", "Trouser", "Pullover", "Dress", "Coat",
+                         "Sandal", "Shirt", "Sneaker", "Bag", "Ankle boot"]
+CLASS_NAMES = [str(digit) for digit in range(10)]  # the labels shown in legends and row names
+
+
+def set_class_names(dataset: str) -> None:
+	"""Show the class names of the dataset in the figures: digits for MNIST, clothing names for Fashion-MNIST."""
+	CLASS_NAMES[:] = FASHION_MNIST_CLASSES if dataset == "fashion_mnist" else [str(digit) for digit in range(10)]
+
+
+def class_name(label) -> str:
+	return CLASS_NAMES[int(label)]
 
 
 def save_figure(fig, path: Path, **kwargs) -> Path:
@@ -35,7 +48,7 @@ def save_figure(fig, path: Path, **kwargs) -> Path:
 
 
 def digit_legend() -> list[Line2D]:
-	return [Line2D([], [], marker="o", linestyle="", color=CMAP(digit), label=str(digit)) for digit in range(10)]
+	return [Line2D([], [], marker="o", linestyle="", color=CMAP(digit), label=class_name(digit)) for digit in range(10)]
 
 
 def draw_points(ax, codes: torch.Tensor, labels: torch.Tensor, edge: bool = False) -> None:
@@ -201,7 +214,7 @@ def save_interpolation(model, data: dict, device: torch.device, out_path: Path,
 		decoded = torch.sigmoid(model.decoder(z.to(device))).view(steps, IMAGE_SIZE, IMAGE_SIZE).cpu()
 		bar = torch.ones(IMAGE_SIZE, gap)
 		rows.append(torch.cat([images[a, 0], bar, *decoded, bar, images[b, 0]], dim=1))
-		row_names.append(f"{int(labels[a])} -> {int(labels[b])}")
+		row_names.append(f"{class_name(labels[a])} -> {class_name(labels[b])}")
 
 	parts = []
 	for i, row in enumerate(rows):
@@ -243,9 +256,40 @@ def _float32_base64(tensor: torch.Tensor) -> str:
 	return base64.b64encode(array.tobytes()).decode("ascii")
 
 
+def _decoder_layers(decoder) -> list[dict]:
+	"""The layers of the decoder (an nn.Sequential) for _HOVER_DECODER_JS, weights as base64 float32.
+
+	Flatten / Unflatten only reshape and are left out: the browser keeps every activation as one flat
+	array in PyTorch's memory order. Any other layer type is an error, so a changed decoder cannot
+	silently give wrong pictures.
+	"""
+	import torch.nn as nn
+
+	layers = []
+	for layer in decoder:
+		if isinstance(layer, nn.Linear):
+			layers.append({"type": "linear", "in": layer.in_features, "out": layer.out_features,
+			               "w": _float32_base64(layer.weight), "b": _float32_base64(layer.bias)})
+		elif isinstance(layer, nn.ConvTranspose2d):
+			(k, k2), (stride, stride2), (pad, pad2) = layer.kernel_size, layer.stride, layer.padding
+			if k != k2 or stride != stride2 or pad != pad2 or layer.output_padding != (0, 0) \
+					or layer.dilation != (1, 1) or layer.groups != 1:
+				raise ValueError(f"the browser decoder supports only square, plain ConvTranspose2d: {layer}")
+			layers.append({"type": "convT", "in": layer.in_channels, "out": layer.out_channels,
+			               "k": k, "stride": stride, "pad": pad,
+			               "w": _float32_base64(layer.weight), "b": _float32_base64(layer.bias)})
+		elif isinstance(layer, nn.ReLU):
+			layers.append({"type": "relu"})
+		elif not isinstance(layer, (nn.Flatten, nn.Unflatten)):
+			raise ValueError(f"the browser decoder does not support {type(layer).__name__}")
+	return layers
+
+
 # Runs in the browser after the plot is drawn. Shows the decoding of the hovered point in a panel:
-# the decoder (Linear -> ReLU -> Linear -> sigmoid) is evaluated in JavaScript with the weights of
-# the model. The __NAME__ markers are replaced in save_scatter_3d; {plot_id} is replaced by plotly.
+# the decoder is evaluated in JavaScript, layer by layer, with the weights of the model (see
+# _decoder_layers: Linear, ReLU and ConvTranspose2d layers; reshapes need no code, the activations
+# are kept as one flat array in PyTorch's (channel, row, column) order). __LAYERS__ and __SIZE__ are
+# replaced in save_scatter_3d; {plot_id} is replaced by plotly.
 _HOVER_DECODER_JS = """
 (function () {
 	const gd = document.getElementById('{plot_id}');
@@ -254,8 +298,52 @@ _HOVER_DECODER_JS = """
 		for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
 		return new Float32Array(bytes.buffer);
 	}
-	const W1 = f32('__W1__'), B1 = f32('__B1__'), W2 = f32('__W2__'), B2 = f32('__B2__');
-	const L = __LATENT__, H = __HIDDEN__, S = __SIZE__, P = S * S;
+	const layers = __LAYERS__;
+	for (const l of layers) if (l.w) { l.w = f32(l.w); l.b = f32(l.b); }
+	const S = __SIZE__, P = S * S;
+
+	function linear(l, x) {  // weight (out, in)
+		const y = new Float32Array(l.out);
+		for (let j = 0; j < l.out; j++) {
+			let s = l.b[j];
+			for (let k = 0; k < l.in; k++) s += l.w[j * l.in + k] * x[k];
+			y[j] = s;
+		}
+		return y;
+	}
+	function convT(l, x) {  // weight (in, out, k, k); output size (h - 1) * stride - 2 * pad + k
+		const h = Math.round(Math.sqrt(x.length / l.in)), k = l.k, o = (h - 1) * l.stride - 2 * l.pad + k;
+		const y = new Float32Array(l.out * o * o);
+		for (let c = 0; c < l.out; c++) y.fill(l.b[c], c * o * o, (c + 1) * o * o);
+		for (let ci = 0; ci < l.in; ci++)
+			for (let iy = 0; iy < h; iy++)
+				for (let ix = 0; ix < h; ix++) {
+					const v = x[(ci * h + iy) * h + ix];
+					if (v === 0) continue;
+					for (let co = 0; co < l.out; co++) {
+						const wb = (ci * l.out + co) * k * k, yb = co * o * o;
+						for (let ky = 0; ky < k; ky++) {
+							const oy = iy * l.stride - l.pad + ky;
+							if (oy < 0 || oy >= o) continue;
+							for (let kx = 0; kx < k; kx++) {
+								const ox = ix * l.stride - l.pad + kx;
+								if (ox < 0 || ox >= o) continue;
+								y[yb + oy * o + ox] += v * l.w[wb + ky * k + kx];
+							}
+						}
+					}
+				}
+		return y;
+	}
+	function decode(z) {
+		let x = Float32Array.from(z);
+		for (const l of layers) {
+			if (l.type === 'linear') x = linear(l, x);
+			else if (l.type === 'convT') x = convT(l, x);
+			else if (l.type === 'relu') x = x.map(v => (v > 0 ? v : 0));
+		}
+		return x;  // logits, P values
+	}
 
 	const panel = document.createElement('div');
 	panel.style.cssText = 'position:fixed;bottom:12px;right:12px;z-index:10;background:#fff;'
@@ -270,16 +358,9 @@ _HOVER_DECODER_JS = """
 	const ctx = canvas.getContext('2d'), image = ctx.createImageData(S, S);
 
 	function show(z, text) {
-		const h = new Float32Array(H);
-		for (let j = 0; j < H; j++) {
-			let s = B1[j];
-			for (let k = 0; k < L; k++) s += W1[j * L + k] * z[k];
-			h[j] = s > 0 ? s : 0;
-		}
+		const logits = decode(z);
 		for (let p = 0; p < P; p++) {
-			let s = B2[p];
-			for (let j = 0; j < H; j++) s += W2[p * H + j] * h[j];
-			const v = Math.round(255 / (1 + Math.exp(-s)));
+			const v = Math.round(255 / (1 + Math.exp(-logits[p])));
 			image.data.set([v, v, v, 255], 4 * p);
 		}
 		ctx.putImageData(image, 0, 0);
@@ -289,7 +370,7 @@ _HOVER_DECODER_JS = """
 	gd.on('plotly_hover', function (event) {
 		const pt = event.points[0];
 		if (pt.data.type !== 'scatter3d') return;
-		show([pt.x, pt.y, pt.z], 'digit ' + pt.data.name + ' | z = ('
+		show([pt.x, pt.y, pt.z], pt.data.name + ' | z = ('
 			+ [pt.x, pt.y, pt.z].map(v => v.toFixed(2)).join(', ') + ')');
 	});
 })();
@@ -327,11 +408,11 @@ def save_scatter_3d(data: dict, out_path: Path, model=None) -> Path:
 		index = (labels == digit).nonzero().flatten()
 		points = codes[index].numpy()
 		fig.add_trace(go.Scatter3d(
-			x=points[:, 0], y=points[:, 1], z=points[:, 2], mode="markers", name=str(digit),
+			x=points[:, 0], y=points[:, 1], z=points[:, 2], mode="markers", name=class_name(digit),
 			marker=dict(size=2, color=to_hex(CMAP(digit)), opacity=0.8),
 			customdata=np.column_stack([index.numpy(), sigma[index].numpy()]),
 			hovertemplate=(
-				f"digit {digit} | sample %{{customdata[0]}}<br>"
+				f"{class_name(digit)} | sample %{{customdata[0]}}<br>"
 				"mu = (%{x:.2f}, %{y:.2f}, %{z:.2f})<br>"
 				"sigma = (%{customdata[1]:.3f}, %{customdata[2]:.3f}, %{customdata[3]:.3f})<extra></extra>"
 			),
@@ -343,24 +424,68 @@ def save_scatter_3d(data: dict, out_path: Path, model=None) -> Path:
 		                "N(0, I) at 1 and 2 sigma | drag to rotate, click the legend to filter digits</sub>"),
 		scene=dict(xaxis=dict(title="latent dim 0", **axis), yaxis=dict(title="latent dim 1", **axis),
 		           zaxis=dict(title="latent dim 2", **axis), aspectmode="data"),
-		legend=dict(title="digit", itemsizing="constant"),
+		legend=dict(title="class", itemsizing="constant"),
 		margin=dict(l=0, r=0, t=60, b=0), template="plotly_white",
 	)
 
 	post_script = None
-	if model is not None:  # decoder: Linear(latent, hidden) -> ReLU -> Linear(hidden, 784)
-		first, last = model.decoder[0], model.decoder[2]
-		replacements = {
-			"__W1__": _float32_base64(first.weight), "__B1__": _float32_base64(first.bias),
-			"__W2__": _float32_base64(last.weight), "__B2__": _float32_base64(last.bias),
-			"__LATENT__": str(first.in_features), "__HIDDEN__": str(first.out_features), "__SIZE__": str(IMAGE_SIZE),
-		}
-		post_script = _HOVER_DECODER_JS
-		for marker, value in replacements.items():
-			post_script = post_script.replace(marker, value)
+	if model is not None:  # the convolutional decoder, evaluated in the browser
+		import json
+
+		post_script = (_HOVER_DECODER_JS
+		               .replace("__LAYERS__", json.dumps(_decoder_layers(model.decoder)))
+		               .replace("__SIZE__", str(IMAGE_SIZE)))
 
 	out_path = Path(out_path)
 	out_path.parent.mkdir(parents=True, exist_ok=True)
 	# include_plotlyjs=True puts plotly.js into the file: it opens offline, without a server
 	fig.write_html(out_path, include_plotlyjs=True, full_html=True, post_script=post_script)
 	return out_path
+
+
+# --------------------------------------------------------------------------- #
+# any latent dimension: PCA view and samples from the prior
+# --------------------------------------------------------------------------- #
+
+def save_pca_scatter(data: dict, out_path: Path) -> Path:
+	"""The encoded images (means mu) projected on the first two principal components, coloured by class.
+
+	For latent_dim > 2, where the codes cannot be drawn directly. The projection is a rotation, so the
+	prior N(0, I) is still N(0, I) in these coordinates: the dashed circles are its 1 and 2 sigma.
+	The title gives the share of the variance of the codes that the two components explain.
+	"""
+	codes = data["codes"].double()
+	centred = codes - codes.mean(0)
+	_, singular, vh = torch.linalg.svd(centred, full_matrices=False)
+	projected = (centred @ vh[:2].T).float()
+	explained = (singular[:2] ** 2 / (singular ** 2).sum()).tolist()
+
+	fig, ax = plt.subplots(figsize=(8, 8))
+	draw_points(ax, projected, data["labels"])
+	for radius in (1, 2):
+		ax.add_patch(Circle((0, 0), radius, fill=False, linestyle="--", color="gray", linewidth=1))
+	ax.legend(handles=digit_legend(), loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=9)
+	ax.set_aspect("equal", adjustable="datalim")
+	ax.grid(True, linestyle=":", alpha=0.5)
+	ax.set_xlabel(f"principal component 1 ({explained[0]:.0%} of the variance)")
+	ax.set_ylabel(f"principal component 2 ({explained[1]:.0%} of the variance)")
+	ax.set_title(f"Encoded latent codes (d = {codes.shape[1]}), first two principal components, "
+	             f"{len(codes)} samples\ntogether {sum(explained):.0%} of the variance; dashed: N(0, I) at 1 and 2 sigma "
+	             "(centred on the mean of the codes)", fontsize=10)
+	return save_figure(fig, out_path, dpi=150, bbox_inches="tight")
+
+
+@torch.no_grad()
+def save_prior_samples(model, latent_dim: int, device: torch.device, out_path: Path, count: int = 64,
+                       seed: int = 0) -> Path:
+	"""Decode `count` samples z ~ N(0, I) (the prior the model generates from), as an 8-column grid."""
+	from torchvision.utils import make_grid
+
+	z = torch.randn(count, latent_dim, generator=torch.Generator().manual_seed(seed))
+	images = torch.sigmoid(model.decoder(z.to(device))).view(-1, 1, IMAGE_SIZE, IMAGE_SIZE).cpu()
+	grid = make_grid(images, nrow=8, padding=2, pad_value=1.0)
+	fig, ax = plt.subplots(figsize=(7, 7.4))
+	ax.imshow(grid.permute(1, 2, 0).numpy(), interpolation="nearest")
+	ax.axis("off")
+	ax.set_title(f"VAE samples from the prior N(0, I), d = {latent_dim}")
+	return save_figure(fig, out_path, dpi=150, bbox_inches="tight")

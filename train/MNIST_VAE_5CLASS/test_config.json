@@ -1,4 +1,4 @@
 {
-  "checkpoint_path": "outputs/vae_2d_20261214-134657/checkpoints/best.pt",
+  "checkpoint_path": "outputs/vae_3d_20261221-113135/checkpoints/best.pt",
   "device": "cpu"
 }

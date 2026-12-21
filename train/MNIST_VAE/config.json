@@ -1,9 +1,8 @@
 {
   "seed": 1,
   "model": {
-    "enc_hidden": 100,
-    "latent_dim": 2,
-    "dec_hidden": 100
+    "conv_channels": [32, 64, 128, 256],
+    "latent_dim": 2
   },
   "training": {
     "num_epochs": 20,

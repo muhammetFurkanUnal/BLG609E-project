@@ -1,4 +1,4 @@
 {
-  "checkpoint_path": "outputs/vae_20261207-211729/checkpoints/best.pt",
+  "checkpoint_path": "outputs/sweep_gauss_prior/mnist_d2_s1/checkpoints/best.pt",
   "device": "cpu"
 }

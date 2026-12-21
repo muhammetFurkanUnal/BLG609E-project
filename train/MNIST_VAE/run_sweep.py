@@ -18,16 +18,18 @@ config.json:
     "output_dir": where the run folders go (relative to this folder)
     "analysis":   settings of the hole analysis (analysis/holes.py) that runs after training:
                   {"checkpoint": "best", "m": 20000, "seed": 0, "checks": "quick"}; "checks": "full" adds
-                  the slow stability check of E1, "none" skips the sanity checks
+                  the slow stability check of E1, "none" skips the sanity checks; "plots": true also
+                  writes the figures of test.py (scatter / PCA, interpolation, prior samples, ...)
 
 Every run has a fixed folder, <output_dir>/<run_name>/, so the script can be stopped and started
 again at any time: finished runs are skipped and an interrupted run continues from its last epoch.
 A run whose saved config.json differs from the current one is not touched (it is reported as
 "config changed"); delete or rename its folder to train it again.
 
-The analysis of a run is written to <run>/analysis/<checkpoint>/holes/ (holes.json, holes.log, figures).
-It counts as done when holes.json is newer than the checkpoint; a checkpoint that changed later (a
-resumed run) is analysed again.
+The analysis of a run is written to <run>/analysis/<checkpoint>/: holes/ (holes.json, holes.log,
+figures) and the figures of test.py. Each part counts as done when its file (holes.json,
+interpolation.png) is newer than the checkpoint; a checkpoint that changed later (a resumed run) is
+analysed again.
 
 After every run, <output_dir>/sweep_summary.csv is rewritten with the state of all runs and, for the
 analysed ones, hole rate, mismatch (equation (3)), leave-one-out mismatch, I / log N and average KL:
@@ -51,8 +53,9 @@ from train import train
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "analysis"))
 from holes import run_hole_analysis  # noqa: E402  (analysis/ is not a package)
+from test import run_visual_analysis  # noqa: E402
 
-ANALYSIS_DEFAULTS = {"checkpoint": "best", "m": 20000, "seed": 0, "checks": "quick"}
+ANALYSIS_DEFAULTS = {"checkpoint": "best", "m": 20000, "seed": 0, "checks": "quick", "plots": True}
 # columns of sweep_summary.csv taken from holes.json -> results
 RESULT_COLUMNS = {
 	"hole_rate": "hole_rate_mc", "hole_rate_se": "hole_rate_mc_se",
@@ -132,28 +135,51 @@ def analysis_paths(run: dict, settings: dict) -> tuple[Path, Path]:
 	return checkpoint, run["run_dir"] / "analysis" / settings["checkpoint"] / "holes" / "holes.json"
 
 
-def analysis_state(run: dict, settings: dict) -> str:
+def part_state(checkpoint: Path, marker: Path) -> str:
 	""""done", "stale" (the checkpoint changed after the analysis), "missing" or "-" (no checkpoint yet)."""
-	checkpoint, holes_json = analysis_paths(run, settings)
 	if not checkpoint.is_file():
 		return "-"
-	if not holes_json.is_file():
+	if not marker.is_file():
 		return "missing"
-	return "done" if holes_json.stat().st_mtime >= checkpoint.stat().st_mtime else "stale"
+	return "done" if marker.stat().st_mtime >= checkpoint.stat().st_mtime else "stale"
+
+
+def analysis_parts(run: dict, settings: dict) -> dict[str, str]:
+	"""State of each part of the analysis: {"holes": ..., "plots": ...} (plots only if enabled)."""
+	checkpoint, holes_json = analysis_paths(run, settings)
+	parts = {"holes": part_state(checkpoint, holes_json)}
+	if settings["plots"]:
+		parts["plots"] = part_state(checkpoint, holes_json.parent.parent / "interpolation.png")
+	return parts
+
+
+def analysis_state(run: dict, settings: dict) -> str:
+	"""The state of the whole analysis: the least finished of its parts."""
+	states = set(analysis_parts(run, settings).values())
+	for state in ("-", "missing", "stale"):
+		if state in states:
+			return state
+	return "done"
 
 
 def analysis_results(run: dict, settings: dict) -> dict:
 	_, holes_json = analysis_paths(run, settings)
-	if analysis_state(run, settings) != "done":
+	if analysis_parts(run, settings)["holes"] != "done":
 		return {}
 	return json.loads(holes_json.read_text(encoding="utf-8"))["results"]
 
 
-def analyze(run: dict, settings: dict) -> None:
+def analyze(run: dict, settings: dict, redo: bool = False) -> None:
+	"""Run the parts of the analysis that are missing or stale (all of them with redo)."""
 	checkpoint, _ = analysis_paths(run, settings)
-	print(f"\n=== analysis of {run['name']} ({checkpoint.name}, checks {settings['checks']})")
+	parts = {name: redo or state != "done" for name, state in analysis_parts(run, settings).items()}
+	print(f"\n=== analysis of {run['name']} ({checkpoint.name}): "
+	      f"{', '.join(name for name, todo in parts.items() if todo)}")
 	start = time.time()
-	run_hole_analysis(checkpoint, m=settings["m"], seed=settings["seed"], checks=settings["checks"])
+	if parts["holes"]:
+		run_hole_analysis(checkpoint, m=settings["m"], seed=settings["seed"], checks=settings["checks"])
+	if parts.get("plots"):
+		run_visual_analysis(checkpoint)
 	print(f"=== analysis of {run['name']} finished in {(time.time() - start) / 60:.1f} min")
 
 
@@ -255,12 +281,12 @@ def main() -> None:
 			if attempt(f"training {run['name']}", lambda: train(run["config"], run_dir=run["run_dir"])):
 				print(f"=== {run['name']} trained in {(time.time() - start) / 60:.1f} min")
 				if needs_analysis(run):  # analyse right away, so an interrupted sweep keeps its analyses
-					attempt(f"analysis {run['name']}", lambda: analyze(run, settings))
+					attempt(f"analysis {run['name']}", lambda: analyze(run, settings, args.reanalyze))
 			write_summary(runs, sweep, keys)
 
 	# runs trained earlier (or in a sweep without analysis) that still have none
 	for run in [run for run in runs if needs_analysis(run)]:
-		attempt(f"analysis {run['name']}", lambda: analyze(run, settings))
+		attempt(f"analysis {run['name']}", lambda: analyze(run, settings, args.reanalyze))
 		write_summary(runs, sweep, keys)
 
 	print()

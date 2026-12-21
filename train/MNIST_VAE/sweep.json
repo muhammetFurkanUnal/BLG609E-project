@@ -12,6 +12,7 @@
     "checkpoint": "best",
     "m": 20000,
     "seed": 0,
-    "checks": "quick"
+    "checks": "quick",
+    "plots": true
   }
 }

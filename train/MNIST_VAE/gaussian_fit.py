@@ -7,6 +7,7 @@ probability but no training image is encoded. fit_and_plot() does everything:
     2. check that the samples reproduce mu and Sigma, and save mu and Sigma
     3. figure 1: test codes by digit + the samples + the 1, 2 and 3 sigma ellipses
        figure 2: the first 64 samples, decoded
+       (figure 1 only for 2 latent dimensions)
 
 The statistics are computed on the CPU (some operations are not supported on MPS).
 
@@ -141,9 +142,8 @@ def fit_and_plot(model, train: dict, test: dict, device: torch.device, out_dir: 
 	torch.save({"mu": mu, "Sigma": cov, "num_train": len(train["codes"]),
 	            "checkpoint": str(checkpoint) if checkpoint is not None else None}, fit_path)
 
-	paths = [
-		fit_path,
-		plot_latent_space(samples, test, mu, cov, out_dir / "latent_gaussian_fit.png"),
-		plot_decoded_samples(model, samples, device, out_dir / "latent_gaussian_samples.png"),
-	]
+	paths = [fit_path]
+	if train["codes"].shape[1] == 2:  # the ellipse figure is a 2D plot
+		paths.append(plot_latent_space(samples, test, mu, cov, out_dir / "latent_gaussian_fit.png"))
+	paths.append(plot_decoded_samples(model, samples, device, out_dir / "latent_gaussian_samples.png"))
 	return {"mu": mu, "Sigma": cov, "samples": samples, "paths": paths}

@@ -1,4 +1,17 @@
+# Python / environment
 .venv
 __pycache__
+
+# Datasets (downloaded by torchvision on first use)
 data/
+
+# Training runs: checkpoints, logs, tensorboard, analysis figures
 outputs/
+
+# Model weights and other PyTorch tensors, wherever they are written
+# (checkpoints, results/*_gauss_fit.pt, ...): reproducible from the code, never committed
+*.pt
+*.pth
+*.ckpt
+# half-written checkpoints (train.py writes <name>.tmp, then renames it)
+*.tmp

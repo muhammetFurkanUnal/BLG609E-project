@@ -10,9 +10,9 @@ typos in the json files.
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 CONFIG_PATH = Path(__file__).with_name("config.json")
 TEST_CONFIG_PATH = Path(__file__).with_name("test_config.json")
@@ -23,9 +23,9 @@ class _Section(BaseModel):
 
 
 class ModelConfig(_Section):
-    enc_hidden: int  # units of the encoder hidden layer
+    # channels of the four convolutional layers of the encoder (the decoder mirrors them), see model.py
+    conv_channels: Annotated[list[int], Field(min_length=4, max_length=4)] = [32, 64, 128, 256]
     latent_dim: int  # size of the latent code z
-    dec_hidden: int  # units of the decoder hidden layer
 
 
 class TrainingConfig(_Section):

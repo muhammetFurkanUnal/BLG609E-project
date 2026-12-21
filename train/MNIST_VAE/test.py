@@ -1,20 +1,27 @@
-"""Test and analyse a trained MNIST variational autoencoder (VAE).
+"""Test and analyse a trained MNIST / Fashion-MNIST variational autoencoder (VAE).
 
-Set the checkpoint in test_config.json (a relative path is resolved next to this file), then:
+    python test.py                                           # checkpoint of test_config.json
+    python test.py --checkpoint outputs/<run>/checkpoints/best.pt
 
-    python test.py
+From other code (run_sweep.py calls this after the hole analysis of every run):
+
+    from test import run_visual_analysis
+    paths = run_visual_analysis(Path("outputs/<run>/checkpoints/best.pt"))
 
 The results are written next to the run they belong to, one folder per checkpoint:
 
-    outputs/vae_<time>/analysis/<best|last>/
-        latent_scatter.png                  the encoded test images (means mu), coloured by digit
-        latent_scatter_3d.html              for latent_dim=3 only (and nothing else): interactive 3D scatter
-        latent_grid_<n>x<n>.png             decoded latent grid, red lines on the image borders
-        latent_grid_<n>x<n>_with_data.png   the same grid with the encoded test images on top
+    outputs/<run>/analysis/<best|last>/
+        latent_scatter.png                  d = 2: the encoded test images (means mu), coloured by class
+        latent_grid_<n>x<n>.png             d = 2: decoded latent grid, red lines on the image borders
+        latent_grid_<n>x<n>_with_data.png   d = 2: the same grid with the encoded test images on top
+        latent_scatter_3d.html              d = 3: interactive 3D scatter (open in a browser)
+        latent_pca.png                      d > 2: the codes on their first two principal components
         interpolation.png                   original A | decoded path from A to B | original B
-        latent_statistics.md / .csv / _hist.png    how the latent codes are distributed
-        latent_gaussian_fit.png / _samples.png     a Gaussian fitted to the training codes
-    results/vae_gauss_fit.pt                mean and covariance of that Gaussian
+        prior_samples.png                   64 decoded samples from the prior N(0, I)
+        latent_statistics.md / .csv / _hist.png    how the latent codes are distributed (histograms: first 6 dims)
+        latent_gaussian_fit.png             d = 2: a Gaussian fitted to the training codes, with its ellipses
+        latent_gaussian_samples.png         64 decoded samples from that Gaussian
+        vae_gauss_fit.pt                    its mean and covariance (python test.py: in results/ instead)
 
 This file only loads the model and the data. The analyses are in plots.py, latent_stats.py
 and gaussian_fit.py.
@@ -53,19 +60,21 @@ def pick_device(name: str) -> torch.device:
 	return torch.device(name if available[name] else "cpu")
 
 
-def load_for_inference() -> tuple[MNIST_VAE, Config, torch.device]:
-	"""Load the checkpoint of test_config.json. Returns (model in eval mode, its training config, device).
+def load_for_inference(checkpoint_path: Path | None = None, device_name: str | None = None
+                       ) -> tuple[MNIST_VAE, Config, torch.device]:
+	"""Load a checkpoint (default: the one of test_config.json). Returns (model in eval mode, its
+	training config, device).
 
 	The model is rebuilt from the config stored in the checkpoint, so it always matches the weights.
 	"""
 	test_cfg = load_test_config()
-	device = pick_device(test_cfg.device)
+	device = pick_device(device_name or test_cfg.device)
 
-	checkpoint_path = resolve(test_cfg.checkpoint_path)
+	checkpoint_path = resolve(Path(checkpoint_path) if checkpoint_path else test_cfg.checkpoint_path)
 	if not checkpoint_path.is_file():
 		raise FileNotFoundError(
 			f"checkpoint not found: {checkpoint_path}\n"
-			f"set checkpoint_path in test_config.json to an existing .pt file"
+			f"set checkpoint_path in test_config.json (or --checkpoint) to an existing .pt file"
 		)
 	state = torch.load(checkpoint_path, map_location=device, weights_only=True)
 	cfg = Config.model_validate(state["config"])
@@ -124,32 +133,53 @@ def decode_to_file(model: MNIST_VAE, z, out_path: Path, device: torch.device, nr
 	return out_path
 
 
-if __name__ == "__main__":
-	model, cfg, device = load_for_inference()
-	checkpoint = resolve(load_test_config().checkpoint_path)
+def run_visual_analysis(checkpoint: Path, results_dir: Path | None = None, device_name: str = "cpu") -> list[Path]:
+	"""All figures and statistics of one checkpoint, for any latent dimension (see the list at the top).
+
+	results_dir: where vae_gauss_fit.pt goes (default: the analysis folder of the checkpoint).
+	Returns the paths of the written files.
+	"""
+	model, cfg, device = load_for_inference(checkpoint, device_name)
+	checkpoint = resolve(Path(checkpoint)).resolve()
 	out_dir = analysis_dir(checkpoint)
-	print(f"loaded VAE from {checkpoint} on {device}")
+	dims = cfg.model.latent_dim
+	plots.set_class_names(cfg.data.dataset)
+	print(f"loaded VAE from {checkpoint} on {device} | dataset {cfg.data.dataset} | latent_dim {dims}")
+
 	data_dir = resolve(cfg.data.data_dir)
-
-	if cfg.model.latent_dim == 3:  # only the interactive 3D scatter, the other plots are 2D
-		test = encode_dataset(model, build_dataset(data_dir, train=False, dataset=cfg.data.dataset), device, keep_images=False)
-		print(f"saved {plots.save_scatter_3d(test, out_dir / 'latent_scatter_3d.html', model=model)}")
-		raise SystemExit
-	if cfg.model.latent_dim != 2:
-		raise SystemExit(f"these plots need latent_dim=2 (or 3), the checkpoint has {cfg.model.latent_dim}")
-
 	train = encode_dataset(model, build_dataset(data_dir, train=True, dataset=cfg.data.dataset), device, keep_images=False)
 	test = encode_dataset(model, build_dataset(data_dir, train=False, dataset=cfg.data.dataset), device)
 	print(f"encoded {len(train['codes'])} training and {len(test['codes'])} test images")
 
-	n = GRID["n"]
-	saved = [
-		plots.save_scatter(test, out_dir / "latent_scatter.png"),
-		plots.save_grid(model, device, out_dir / f"latent_grid_{n}x{n}.png", **GRID),
-		plots.save_grid(model, device, out_dir / f"latent_grid_{n}x{n}_with_data.png", **GRID, data=test),
+	saved = []
+	if dims == 2:
+		n = GRID["n"]
+		saved += [
+			plots.save_scatter(test, out_dir / "latent_scatter.png"),
+			plots.save_grid(model, device, out_dir / f"latent_grid_{n}x{n}.png", **GRID),
+			plots.save_grid(model, device, out_dir / f"latent_grid_{n}x{n}_with_data.png", **GRID, data=test),
+		]
+	if dims == 3:
+		saved.append(plots.save_scatter_3d(test, out_dir / "latent_scatter_3d.html", model=model))
+	if dims > 2:
+		saved.append(plots.save_pca_scatter(test, out_dir / "latent_pca.png"))
+	saved += [
 		plots.save_interpolation(model, test, device, out_dir / "interpolation.png", **INTERPOLATION),
+		plots.save_prior_samples(model, dims, device, out_dir / "prior_samples.png"),
 		*latent_stats.analyze(train, test, out_dir, checkpoint)["paths"],
-		*gaussian_fit.fit_and_plot(model, train, test, device, out_dir, RESULTS_DIR, checkpoint)["paths"],
+		*gaussian_fit.fit_and_plot(model, train, test, device, out_dir, results_dir or out_dir, checkpoint)["paths"],
 	]
 	for path in saved:
 		print(f"saved {path}")
+	return saved
+
+
+if __name__ == "__main__":
+	import argparse
+
+	parser = argparse.ArgumentParser(description="Figures and statistics of a trained VAE.")
+	parser.add_argument("--checkpoint", type=Path, default=None,
+	                    help="checkpoint to analyse (default: checkpoint_path of test_config.json)")
+	args = parser.parse_args()
+	run_visual_analysis(args.checkpoint or resolve(load_test_config().checkpoint_path), results_dir=RESULTS_DIR,
+	                    device_name=load_test_config().device)
