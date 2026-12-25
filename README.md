@@ -9,14 +9,14 @@ models. For every model the mismatch KL(q(z) ‖ p(z)) is estimated and compared
 interpolation and memorisation.
 
 - **Final report:** [report/report.pdf](report/report.pdf)
-- **Plan and hypotheses:** [proposal.pdf](proposal.pdf)
+- **Plan and hypotheses:** [report/proposal.pdf](report/proposal.pdf)
 - **All numbers:** [results/](results/)
 
 ## Layout
 
 | Path | Content |
 |---|---|
-| `report/` | LaTeX source of the final report; `figures/` and `tables/` are generated |
+| `report/` | proposal, final report and its LaTeX source; `figures/` and `tables/` are generated |
 | `results/` | `metrics_per_model.csv`, `metrics_summary.csv`, `hypotheses.json`, `stability.json` (generated) |
 | `train/MNIST_VAE/` | the study: model, priors, training, sweep of 48 runs |
 | `train/MNIST_VAE/analysis/` | estimators (`holes.py`, `gmm_mismatch.py`), metric suite (`evaluate.py`), its checks (`check_metrics.py`), report output (`make_report.py`) |
@@ -40,7 +40,8 @@ python analysis/evaluate.py --stability         # E1: stability of the estimator
 python analysis/check_metrics.py                # optional: compares the metrics with reference implementations
 python analysis/make_report.py                  # results/, report/tables/, report/figures/
 
-cd ../../report && tectonic report.tex          # brew install tectonic; or: latexmk -pdf report.tex
+cd ../../report                                 # needs a TeX distribution, e.g. BasicTeX
+pdflatex report && bibtex report && pdflatex report && pdflatex report
 ```
 
 Measured on an Apple M4 MacBook Air: classifiers 7 min, metric suite about 30 min (two processes). The settings of
