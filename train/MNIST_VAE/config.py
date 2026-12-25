@@ -14,6 +14,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from priors import PriorConfig, StandardNormalConfig
+
 CONFIG_PATH = Path(__file__).with_name("config.json")
 TEST_CONFIG_PATH = Path(__file__).with_name("test_config.json")
 
@@ -26,6 +28,11 @@ class ModelConfig(_Section):
     # channels of the four convolutional layers of the encoder (the decoder mirrors them), see model.py
     conv_channels: Annotated[list[int], Field(min_length=4, max_length=4)] = [32, 64, 128, 256]
     latent_dim: int  # size of the latent code z
+    # the prior p(z), see priors.py: {"type": "standard_normal" | "student_t" | "mog" | "vamp", ...}
+    prior: PriorConfig = StandardNormalConfig()
+    # decoder likelihood p(x|z): "gaussian" = N(x; decoder mean, sigma^2 I) with one learned sigma
+    # (the proposal); "bernoulli" = binary cross-entropy (the default of older checkpoints)
+    likelihood: Literal["bernoulli", "gaussian"] = "bernoulli"
 
 
 class TrainingConfig(_Section):
@@ -33,6 +40,9 @@ class TrainingConfig(_Section):
     batch_size: int
     learning_rate: float
     device: Literal["cpu", "cuda", "mps"]  # falls back to cpu if not available
+    kl_warmup_epochs: float = Field(0, ge=0)  # KL weight beta rises linearly from 0 to 1 over these epochs (0: always 1)
+    kl_samples: int = Field(1, ge=1)  # samples z ~ q(z|x) per image for a Monte Carlo KL term
+    grad_clip_norm: float | None = Field(None, gt=0)  # clip the gradient norm to this value (None: no clipping)
 
 
 class DataConfig(_Section):

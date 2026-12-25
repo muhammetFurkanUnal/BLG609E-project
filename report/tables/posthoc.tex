@@ -1,0 +1,25 @@
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Data, $d$ & Prior & $D_{\mathrm{smooth}}$ & HR$_{\mathrm{smooth}}$ & HR$_{\mathrm{clf}}$ & FD & Comp. \\
+\midrule
+MNIST, 2 & $\mathcal{N}(0,I)$ & 0.73 & 1.6 & 19.1 & 477 & -- \\
+ & ~+ diag. fit & 0.15 & 1.7 & 13.5 & 424 & 57.6 \\
+ & ~+ full fit & 0.12 & 1.4 & 13.4 & 420 & 58.9 \\
+ & trained MoG & 0.17 & 2.0 & 12.4 & 417 & 52.8 \\
+\midrule
+MNIST, 16 & $\mathcal{N}(0,I)$ & 6.96 & 28.7 & 38.2 & 338 & -- \\
+ & ~+ diag. fit & 4.79 & 23.2 & 20.9 & 111 & 71.0 \\
+ & ~+ full fit & 1.85 & 8.0 & 7.3 & 20 & 88.7 \\
+ & trained MoG & 5.15 & 26.3 & 20.2 & 121 & 66.4 \\
+\midrule
+Fashion, 2 & $\mathcal{N}(0,I)$ & 0.55 & 4.5 & 5.3 & 142 & -- \\
+ & ~+ diag. fit & 0.17 & 2.5 & 4.7 & 139 & 49.9 \\
+ & ~+ full fit & 0.14 & 2.6 & 4.4 & 140 & 54.2 \\
+ & trained MoG & 0.18 & 2.1 & 4.7 & 138 & 53.9 \\
+\midrule
+Fashion, 16 & $\mathcal{N}(0,I)$ & 4.89 & 27.1 & 12.8 & 145 & -- \\
+ & ~+ diag. fit & 2.89 & 14.3 & 4.8 & 56 & 56.0 \\
+ & ~+ full fit & 1.47 & 6.1 & 3.6 & 37 & 60.6 \\
+ & trained MoG & 4.15 & 16.8 & 4.8 & 58 & 54.0 \\
+\bottomrule
+\end{tabular}

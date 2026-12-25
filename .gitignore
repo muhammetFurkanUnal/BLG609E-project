@@ -15,3 +15,14 @@ outputs/
 *.ckpt
 # half-written checkpoints (train.py writes <name>.tmp, then renames it)
 *.tmp
+
+# macOS
+.DS_Store
+
+# LaTeX build files (report/report.pdf itself is tracked)
+report/*.aux
+report/*.bbl
+report/*.blg
+report/*.log
+report/*.out
+report/*.synctex.gz

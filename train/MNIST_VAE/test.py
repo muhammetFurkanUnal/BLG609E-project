@@ -11,13 +11,14 @@ From other code (run_sweep.py calls this after the hole analysis of every run):
 The results are written next to the run they belong to, one folder per checkpoint:
 
     outputs/<run>/analysis/<best|last>/
-        latent_scatter.png                  d = 2: the encoded test images (means mu), coloured by class
+        latent_scatter.png                  d = 2: the encoded test images (means mu), coloured by class, and the prior
         latent_grid_<n>x<n>.png             d = 2: decoded latent grid, red lines on the image borders
         latent_grid_<n>x<n>_with_data.png   d = 2: the same grid with the encoded test images on top
         latent_scatter_3d.html              d = 3: interactive 3D scatter (open in a browser)
         latent_pca.png                      d > 2: the codes on their first two principal components
         interpolation.png                   original A | decoded path from A to B | original B
-        prior_samples.png                   64 decoded samples from the prior N(0, I)
+        prior_samples.png                   64 decoded samples from the prior p(z) of the model
+        pseudo_inputs.png                   VampPrior only: the learned pseudo-inputs and their decodings
         latent_statistics.md / .csv / _hist.png    how the latent codes are distributed (histograms: first 6 dims)
         latent_gaussian_fit.png             d = 2: a Gaussian fitted to the training codes, with its ellipses
         latent_gaussian_samples.png         64 decoded samples from that Gaussian
@@ -43,10 +44,10 @@ from model import IMAGE_SIZE, MNIST_VAE
 HERE = Path(__file__).resolve().parent
 
 # --- analysis settings (edit here) -------------------------------------------------------
-# Latent grid: n x n images covering [low, high] on both axes, a red line every `step` latent
-# units. `step` should be a multiple of (high - low) / n. The KL term keeps the codes near N(0, I),
-# so [-3, 3] covers almost all of them.
-GRID = dict(n=60, low=-3, high=3, step=1.0)  # images of 0.1 latent units, a red line every 10 images
+# Latent grid: n x n images covering [-w, w] on both axes, a red line every `step` latent units.
+# w is chosen per model (plots.plot_half_width): at least 3, and wide enough for 99.5% of the test
+# codes, since priors other than N(0, I) (a mixture, heavy tails) can spread the codes further.
+GRID = dict(n=60, step=1.0)  # with w = 3: images of 0.1 latent units, a red line every 10 images
 INTERPOLATION = dict(num_pairs=20, steps=10, seed=0)  # rows of the figure (at most 45), images per path, which pairs
 RESULTS_DIR = HERE / "results"  # mean and covariance of the Gaussian fit
 
@@ -153,16 +154,19 @@ def run_visual_analysis(checkpoint: Path, results_dir: Path | None = None, devic
 
 	saved = []
 	if dims == 2:
-		n = GRID["n"]
+		n, half = GRID["n"], plots.plot_half_width(test["codes"])
+		grid = dict(GRID, low=-half, high=half)
 		saved += [
-			plots.save_scatter(test, out_dir / "latent_scatter.png"),
-			plots.save_grid(model, device, out_dir / f"latent_grid_{n}x{n}.png", **GRID),
-			plots.save_grid(model, device, out_dir / f"latent_grid_{n}x{n}_with_data.png", **GRID, data=test),
+			plots.save_scatter(test, out_dir / "latent_scatter.png", prior=model.prior),
+			plots.save_grid(model, device, out_dir / f"latent_grid_{n}x{n}.png", **grid),
+			plots.save_grid(model, device, out_dir / f"latent_grid_{n}x{n}_with_data.png", **grid, data=test),
 		]
 	if dims == 3:
 		saved.append(plots.save_scatter_3d(test, out_dir / "latent_scatter_3d.html", model=model))
 	if dims > 2:
-		saved.append(plots.save_pca_scatter(test, out_dir / "latent_pca.png"))
+		saved.append(plots.save_pca_scatter(test, out_dir / "latent_pca.png", prior=model.prior))
+	if model.prior.name == "vamp":
+		saved.append(plots.save_pseudo_inputs(model, out_dir / "pseudo_inputs.png"))
 	saved += [
 		plots.save_interpolation(model, test, device, out_dir / "interpolation.png", **INTERPOLATION),
 		plots.save_prior_samples(model, dims, device, out_dir / "prior_samples.png"),

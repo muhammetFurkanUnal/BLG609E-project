@@ -1,8 +1,14 @@
 {
-  "name": "gauss_prior",
-  "output_dir": "outputs/sweep_gauss_prior",
-  "run_name": "{data.dataset}_d{model.latent_dim}_s{seed}",
+  "name": "priors",
+  "output_dir": "outputs/sweep_priors",
+  "run_name": "{model.prior.type}_{data.dataset}_d{model.latent_dim}_s{seed}",
   "grid": {
+    "model.prior": [
+      {"type": "standard_normal", "kl": "closed_form"},
+      {"type": "student_t", "nu": 3.0},
+      {"type": "mog", "components": 10},
+      {"type": "vamp", "pseudo_inputs": 500, "init": "noise"}
+    ],
     "data.dataset": ["mnist", "fashion_mnist"],
     "model.latent_dim": [2, 16],
     "seed": [1, 2, 3]
@@ -13,6 +19,7 @@
     "m": 20000,
     "seed": 0,
     "checks": "quick",
-    "plots": true
+    "plots": true,
+    "gmm_components": [1, 5, 10, 25, 50, 100, 200]
   }
 }

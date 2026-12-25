@@ -150,7 +150,7 @@ def build_report(per_dim: dict, joint: dict, n_train: int, n_test: int, checkpoi
 	         "the same mean and std. It is a distance only (no p-value), because the parameters are estimated from "
 	         f"the same data. Approximate 5% critical value (Lilliefors): {ks_critical(n_train)} for train, "
 	         f"{ks_critical(n_test)} for test; a larger D rejects normality. `KS N(0,1)` is the distance to the "
-	         "standard normal, i.e. the prior of the VAE.", ""]
+	         "standard normal (the prior of the standard-normal VAE; a reference only for the other priors).", ""]
 	normal_row = ["normal", "-", "0.000", "0.000", "-", "-", *(pct(v) for v in NORMAL_WITHIN.values())]
 	text.append(markdown_table(
 		["split", "dim", "skewness", "excess kurtosis", "KS fitted", "KS N(0,1)", "within 1σ", "within 2σ", "within 3σ"],
@@ -170,10 +170,12 @@ def build_report(per_dim: dict, joint: dict, n_train: int, n_test: int, checkpoi
 		 "inside 1σ ellipse", "inside 2σ ellipse", "inside 3σ ellipse"], joint_rows))
 
 	text += ["", "## Posterior noise", "",
-	         "sigma is the std of the encoded distribution q(z|x); the prior has sigma = 1. `aggregated std` = "
+	         "sigma is the std of the encoded distribution q(z|x); N(0, I) has sigma = 1. `KL to N(0,1)` is the "
+	         "closed-form KL of each dimension to the standard normal: the KL term of the standard-normal VAE, a "
+	         "reference only for the other priors (their KL term is in holes.json). `aggregated std` = "
 	         "sqrt(Var(mu) + E[sigma²]) is the std of the codes if they were sampled instead of using the means.", "",
 	         markdown_table(
-		         ["split", "dim", "mean σ", "min σ", "max σ", "KL (nats, mean)", "aggregated std"],
+		         ["split", "dim", "mean σ", "min σ", "max σ", "KL to N(0,1) (nats, mean)", "aggregated std"],
 		         [[split, str(r["dim"]), num(r["post_sigma_mean"]), num(r["post_sigma_min"]), num(r["post_sigma_max"]),
 		           num(r["kl_mean"]), num(r["aggregated_std"])] for split in per_dim for r in per_dim[split]])]
 	return "\n".join(text) + "\n"

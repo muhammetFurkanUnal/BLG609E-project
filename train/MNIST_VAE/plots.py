@@ -9,6 +9,7 @@ The functions take the encoded data as a dict (made by encode_dataset in test.py
 """
 
 import itertools
+import math
 from pathlib import Path
 
 import matplotlib
@@ -18,9 +19,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from matplotlib.lines import Line2D
-from matplotlib.patches import Circle, Ellipse
+from matplotlib.patches import Ellipse
 
 from model import IMAGE_SIZE
+from priors import ChunkedLogProb
 
 CMAP = plt.get_cmap("tab10")  # one colour per class
 
@@ -61,33 +63,101 @@ def draw_points(ax, codes: torch.Tensor, labels: torch.Tensor, edge: bool = Fals
 
 
 # --------------------------------------------------------------------------- #
+# the prior (any of priors.py)
+# --------------------------------------------------------------------------- #
+
+PRIOR_LABELS = {"standard_normal": "N(0, I)", "student_t": "Student-t", "mog": "mixture of Gaussians",
+                "vamp": "VampPrior"}
+PRIOR_MASSES = (0.39, 0.86, 0.99)  # for N(0, I) in 2D: the 1, 2 and 3 sigma regions
+
+
+def prior_label(prior) -> str:
+	return PRIOR_LABELS.get(getattr(prior, "name", ""), "prior")
+
+
+@torch.no_grad()
+def prior_samples(prior, count: int, seed: int = 0) -> torch.Tensor:
+	"""count samples z ~ p(z) on the cpu, with a fixed seed (the global random state is left alone)."""
+	with torch.random.fork_rng(devices=[]):
+		torch.manual_seed(seed)
+		return prior.distribution().sample((count,)).cpu()
+
+
+@torch.no_grad()
+def prior_component_means(prior) -> torch.Tensor | None:
+	"""The component means of a mixture prior (MoG: m_k, VampPrior: the codes of the pseudo-inputs), else None."""
+	dist = prior.distribution()
+	if isinstance(dist, torch.distributions.MixtureSameFamily):
+		return dist.component_distribution.mean.detach().cpu()  # for the MoG this is the parameter itself
+	return None
+
+
+@torch.no_grad()
+def draw_prior_2d(ax, prior, half: float, seed: int = 0) -> list[Line2D]:
+	"""The prior in a 2D latent plane: dashed contours of the highest-density regions holding 39 / 86 / 99%
+	of its mass (for N(0, I) the 1, 2 and 3 sigma circles) and, for a mixture, the component means.
+
+	The levels come from prior samples, so they are right for any prior, also when part of the mass lies
+	outside the plotted square. Returns legend handles.
+	"""
+	dist = ChunkedLogProb(prior.distribution())
+	log_p_samples = dist.log_prob(prior_samples(prior, 100_000, seed).to(_device(prior))).cpu()
+	levels = sorted(torch.quantile(log_p_samples, torch.tensor([1 - m for m in PRIOR_MASSES])).tolist())
+	axis = torch.linspace(-half, half, 300)
+	gy, gx = torch.meshgrid(axis, axis, indexing="ij")
+	log_p = dist.log_prob(torch.stack([gx.flatten(), gy.flatten()], 1).to(_device(prior))).cpu().view(300, 300)
+	ax.contour(axis, axis, log_p, levels=levels, colors="0.35", linestyles=[":", "--", "-"], linewidths=1, zorder=4)
+	handles = [Line2D([], [], color="0.35", linestyle="--", label=f"prior {prior_label(prior)}: 39 / 86 / 99% mass")]
+	means = prior_component_means(prior)
+	if means is not None:
+		big = len(means) <= 50
+		ax.scatter(means[:, 0], means[:, 1], marker="x", s=60 if big else 10, color="black",
+		           linewidths=2 if big else 0.8, zorder=5)
+		handles.append(Line2D([], [], marker="x", linestyle="", color="black",
+		                      label="component means" if prior.name == "mog" else "pseudo-input codes"))
+	return handles
+
+
+def _device(prior) -> torch.device:
+	for tensor in [*prior.parameters(), *prior.buffers()]:
+		return tensor.device
+	return torch.device("cpu")
+
+
+def plot_half_width(codes: torch.Tensor, minimum: float = 3.0) -> float:
+	"""A square [-w, w]^2 that shows (almost) all codes: the 99.5% quantile of max |z_j|, plus a margin."""
+	return max(minimum, math.ceil(torch.quantile(codes.abs().amax(1).float(), 0.995).item() + 0.5))
+
+
+# --------------------------------------------------------------------------- #
 # encoded data
 # --------------------------------------------------------------------------- #
 
-def draw_prior_and_posteriors(ax, data: dict, count: int = 100, seed: int = 0) -> None:
-	"""Draw the prior N(0, I) as two dashed circles (1 and 2 standard deviations) and the
-	+-1 standard deviation ellipses of the posteriors of `count` random images."""
-	for radius in (1, 2):
-		ax.add_patch(Circle((0, 0), radius, fill=False, linestyle="--", color="gray", linewidth=1))
+def draw_posteriors(ax, data: dict, count: int = 100, seed: int = 0) -> None:
+	"""The +-1 standard deviation ellipses of the posteriors of `count` random images."""
 	codes, sigma = data["codes"], torch.exp(0.5 * data["logvar"])
 	for i in torch.randperm(len(codes), generator=torch.Generator().manual_seed(seed))[:count].tolist():
 		ax.add_patch(Ellipse(codes[i].tolist(), 2 * sigma[i, 0].item(), 2 * sigma[i, 1].item(),
 		                     fill=False, edgecolor="black", alpha=0.25, linewidth=0.6))
 
 
-def save_scatter(data: dict, out_path: Path) -> Path:
-	"""The encoded images (their means mu) in the latent plane, coloured by digit, with the prior
-	and some posteriors."""
+def save_scatter(data: dict, out_path: Path, prior=None) -> Path:
+	"""The encoded images (their means mu) in the latent plane, coloured by class, with the prior
+	(contours of its 39 / 86 / 99% regions, see draw_prior_2d) and some posteriors."""
 	fig, ax = plt.subplots(figsize=(8, 8))
+	half = plot_half_width(data["codes"])
 	draw_points(ax, data["codes"], data["labels"])
-	draw_prior_and_posteriors(ax, data)
-	ax.legend(handles=digit_legend(), loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=9)
-	ax.set_aspect("equal", adjustable="datalim")
+	draw_posteriors(ax, data)
+	handles = draw_prior_2d(ax, prior, half) if prior is not None else []
+	ax.legend(handles=digit_legend() + handles, loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=9)
+	ax.set_xlim(-half, half)
+	ax.set_ylim(-half, half)
+	ax.set_aspect("equal")
 	ax.grid(True, linestyle=":", alpha=0.5)
 	ax.set_xlabel("latent dim 0")
 	ax.set_ylabel("latent dim 1")
-	ax.set_title(f"Encoded latent codes ({len(data['codes'])} samples)\n"
-	             "dashed: N(0, I) at 1 and 2 sigma, ellipses: +-1 sigma of 100 samples", fontsize=10)
+	ax.set_title(f"Encoded latent codes ({len(data['codes'])} samples), prior {prior_label(prior)}\n"
+	             "dashed: prior regions with 39 / 86 / 99% of the mass, ellipses: +-1 sigma of 100 samples", fontsize=10)
 	return save_figure(fig, out_path, dpi=150, bbox_inches="tight")
 
 
@@ -382,8 +452,8 @@ def save_scatter_3d(data: dict, out_path: Path, model=None) -> Path:
 	self-contained HTML file (plotly). Open it in a browser: drag to rotate, scroll to zoom,
 	click a digit in the legend to hide it, double-click to show only that digit.
 
-	The prior N(0, I) is drawn as translucent spheres of radius 1 and 2 (toggle them in the
-	legend). Hovering a point shows its digit, mu and sigma; with `model` given, a panel also shows
+	The prior (model.prior) is drawn too: N(0, I) as translucent spheres of radius 1 and 2, any other
+	prior as a cloud of its samples (toggle them in the legend). Hovering a point shows its digit, mu and sigma; with `model` given, a panel also shows
 	the decoding of the hovered mu (the decoder runs in the browser, the weights are in the file).
 	"""
 	import plotly.graph_objects as go
@@ -395,14 +465,30 @@ def save_scatter_3d(data: dict, out_path: Path, model=None) -> Path:
 	sigma = torch.exp(0.5 * data["logvar"])
 	fig = go.Figure()
 
-	# the prior: spheres at 1 and 2 standard deviations
-	u, v = np.mgrid[0:2 * np.pi:48j, 0:np.pi:24j]
-	for radius, visible in ((1, True), (2, "legendonly")):
-		fig.add_trace(go.Surface(
-			x=radius * np.cos(u) * np.sin(v), y=radius * np.sin(u) * np.sin(v), z=radius * np.cos(v),
-			colorscale=[[0, "gray"], [1, "gray"]], opacity=0.2, showscale=False, hoverinfo="skip",
-			name=f"N(0, I), {radius} sigma", showlegend=True, visible=visible,
-		))
+	prior = getattr(model, "prior", None)
+	if prior is None or prior.name == "standard_normal":
+		# the prior N(0, I): spheres at 1 and 2 standard deviations
+		u, v = np.mgrid[0:2 * np.pi:48j, 0:np.pi:24j]
+		for radius, visible in ((1, True), (2, "legendonly")):
+			fig.add_trace(go.Surface(
+				x=radius * np.cos(u) * np.sin(v), y=radius * np.sin(u) * np.sin(v), z=radius * np.cos(v),
+				colorscale=[[0, "gray"], [1, "gray"]], opacity=0.2, showscale=False, hoverinfo="skip",
+				name=f"N(0, I), {radius} sigma", showlegend=True, visible=visible,
+			))
+		prior_text = "gray spheres: N(0, I) at 1 and 2 sigma"
+	else:
+		# any other prior: its samples (and the component means of a mixture)
+		samples = prior_samples(prior, 3000).numpy()
+		fig.add_trace(go.Scatter3d(
+			x=samples[:, 0], y=samples[:, 1], z=samples[:, 2], mode="markers", name=f"prior samples ({prior_label(prior)})",
+			marker=dict(size=1.5, color="gray", opacity=0.3), hoverinfo="skip"))
+		means = prior_component_means(prior)
+		if means is not None:
+			fig.add_trace(go.Scatter3d(
+				x=means[:, 0].numpy(), y=means[:, 1].numpy(), z=means[:, 2].numpy(), mode="markers",
+				name="component means" if prior.name == "mog" else "pseudo-input codes",
+				marker=dict(size=4, color="black", symbol="x"), hoverinfo="skip"))
+		prior_text = f"gray: samples of the prior {prior_label(prior)}"
 
 	for digit in range(10):
 		index = (labels == digit).nonzero().flatten()
@@ -420,8 +506,8 @@ def save_scatter_3d(data: dict, out_path: Path, model=None) -> Path:
 
 	axis = dict(showbackground=True, backgroundcolor="#f4f4f4", gridcolor="#ddd", zerolinecolor="#999")
 	fig.update_layout(
-		title=dict(text=f"Encoded latent codes, 3D ({len(codes)} samples)<br><sub>gray spheres: "
-		                "N(0, I) at 1 and 2 sigma | drag to rotate, click the legend to filter digits</sub>"),
+		title=dict(text=f"Encoded latent codes, 3D ({len(codes)} samples)<br><sub>{prior_text} "
+		                "| drag to rotate, click the legend to filter digits</sub>"),
 		scene=dict(xaxis=dict(title="latent dim 0", **axis), yaxis=dict(title="latent dim 1", **axis),
 		           zaxis=dict(title="latent dim 2", **axis), aspectmode="data"),
 		legend=dict(title="class", itemsizing="constant"),
@@ -447,45 +533,83 @@ def save_scatter_3d(data: dict, out_path: Path, model=None) -> Path:
 # any latent dimension: PCA view and samples from the prior
 # --------------------------------------------------------------------------- #
 
-def save_pca_scatter(data: dict, out_path: Path) -> Path:
+def save_pca_scatter(data: dict, out_path: Path, prior=None) -> Path:
 	"""The encoded images (means mu) projected on the first two principal components, coloured by class.
 
-	For latent_dim > 2, where the codes cannot be drawn directly. The projection is a rotation, so the
-	prior N(0, I) is still N(0, I) in these coordinates: the dashed circles are its 1 and 2 sigma.
-	The title gives the share of the variance of the codes that the two components explain.
+	For latent_dim > 2, where the codes cannot be drawn directly. With a prior, 5000 prior samples
+	(gray) and, for a mixture, the component means (x) are projected the same way, so the figure shows
+	where the prior puts its mass compared to the data. The title gives the share of the variance of
+	the codes that the two components explain.
 	"""
 	codes = data["codes"].double()
-	centred = codes - codes.mean(0)
-	_, singular, vh = torch.linalg.svd(centred, full_matrices=False)
-	projected = (centred @ vh[:2].T).float()
+	centre = codes.mean(0)
+	_, singular, vh = torch.linalg.svd(codes - centre, full_matrices=False)
+	project = lambda z: ((z.double() - centre) @ vh[:2].T).float()
+	projected = project(codes)
 	explained = (singular[:2] ** 2 / (singular ** 2).sum()).tolist()
 
 	fig, ax = plt.subplots(figsize=(8, 8))
+	handles = []
+	if prior is not None:
+		samples = project(prior_samples(prior, 5000))
+		ax.scatter(samples[:, 0], samples[:, 1], s=2, color="0.55", alpha=0.35, linewidths=0, zorder=2)
+		handles.append(Line2D([], [], marker="o", linestyle="", color="0.55",
+		                      label=f"prior samples ({prior_label(prior)})"))
+		means = prior_component_means(prior)
+		if means is not None:
+			means = project(means)
+			ax.scatter(means[:, 0], means[:, 1], marker="x", s=60 if len(means) <= 50 else 10, color="black",
+			           linewidths=2 if len(means) <= 50 else 0.8, zorder=5)
+			handles.append(Line2D([], [], marker="x", linestyle="", color="black",
+			                      label="component means" if prior.name == "mog" else "pseudo-input codes"))
 	draw_points(ax, projected, data["labels"])
-	for radius in (1, 2):
-		ax.add_patch(Circle((0, 0), radius, fill=False, linestyle="--", color="gray", linewidth=1))
-	ax.legend(handles=digit_legend(), loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=9)
-	ax.set_aspect("equal", adjustable="datalim")
+	half = plot_half_width(projected)
+	ax.set_xlim(-half, half)
+	ax.set_ylim(-half, half)
+	ax.legend(handles=digit_legend() + handles, loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=9)
+	ax.set_aspect("equal")
 	ax.grid(True, linestyle=":", alpha=0.5)
 	ax.set_xlabel(f"principal component 1 ({explained[0]:.0%} of the variance)")
 	ax.set_ylabel(f"principal component 2 ({explained[1]:.0%} of the variance)")
 	ax.set_title(f"Encoded latent codes (d = {codes.shape[1]}), first two principal components, "
-	             f"{len(codes)} samples\ntogether {sum(explained):.0%} of the variance; dashed: N(0, I) at 1 and 2 sigma "
-	             "(centred on the mean of the codes)", fontsize=10)
+	             f"{len(codes)} samples\ntogether {sum(explained):.0%} of the variance (centred on the mean of the codes)"
+	             + (f"; gray: samples of the prior {prior_label(prior)}" if prior is not None else ""), fontsize=10)
 	return save_figure(fig, out_path, dpi=150, bbox_inches="tight")
 
 
 @torch.no_grad()
 def save_prior_samples(model, latent_dim: int, device: torch.device, out_path: Path, count: int = 64,
                        seed: int = 0) -> Path:
-	"""Decode `count` samples z ~ N(0, I) (the prior the model generates from), as an 8-column grid."""
+	"""Decode `count` samples z ~ p(z) (the prior the model was trained with and generates from), 8 per row."""
 	from torchvision.utils import make_grid
 
-	z = torch.randn(count, latent_dim, generator=torch.Generator().manual_seed(seed))
+	z = prior_samples(model.prior, count, seed)
 	images = torch.sigmoid(model.decoder(z.to(device))).view(-1, 1, IMAGE_SIZE, IMAGE_SIZE).cpu()
 	grid = make_grid(images, nrow=8, padding=2, pad_value=1.0)
 	fig, ax = plt.subplots(figsize=(7, 7.4))
 	ax.imshow(grid.permute(1, 2, 0).numpy(), interpolation="nearest")
 	ax.axis("off")
-	ax.set_title(f"VAE samples from the prior N(0, I), d = {latent_dim}")
+	ax.set_title(f"VAE samples from the prior {prior_label(model.prior)}, d = {latent_dim}")
+	return save_figure(fig, out_path, dpi=150, bbox_inches="tight")
+
+
+@torch.no_grad()
+def save_pseudo_inputs(model, out_path: Path, count: int = 100) -> Path:
+	"""VampPrior: the first `count` learned pseudo-inputs u_k (left) and their decoded codes (right).
+
+	Pseudo-inputs that look like real training images are a sign of memorisation (SQ4 of the proposal).
+	"""
+	from torchvision.utils import make_grid
+
+	u = model.prior.pseudo_inputs()[:count]
+	mu, _ = model.encoder(u)
+	decoded = torch.sigmoid(model.decoder(mu)).view(-1, 1, IMAGE_SIZE, IMAGE_SIZE)
+	nrow = math.ceil(math.sqrt(len(u)))
+	fig, axes = plt.subplots(1, 2, figsize=(14, 7.4))
+	for ax, images, title in ((axes[0], u, "pseudo-inputs u_k"), (axes[1], decoded, "decoded means of q(z | u_k)")):
+		grid = make_grid(images.cpu(), nrow=nrow, padding=2, pad_value=1.0)
+		ax.imshow(grid.permute(1, 2, 0).numpy(), interpolation="nearest")
+		ax.axis("off")
+		ax.set_title(title)
+	fig.suptitle(f"VampPrior: {len(u)} of {len(model.prior.pseudo_logits)} pseudo-inputs")
 	return save_figure(fig, out_path, dpi=150, bbox_inches="tight")

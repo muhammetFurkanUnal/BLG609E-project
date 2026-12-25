@@ -1,0 +1,20 @@
+{
+  "seed": 1,
+  "datasets": ["mnist", "fashion_mnist"],
+  "model": {
+    "channels": [32, 64, 128],
+    "feature_dim": 128,
+    "dropout": 0.3
+  },
+  "training": {
+    "num_epochs": 20,
+    "batch_size": 128,
+    "learning_rate": 1e-3,
+    "weight_decay": 1e-2,
+    "val_size": 5000,
+    "augment": true,
+    "device": "mps"
+  },
+  "data_dir": "../../data",
+  "output_dir": "outputs"
+}

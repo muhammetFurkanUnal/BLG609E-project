@@ -12,9 +12,11 @@
 The sweep file (sweep.json) holds only what changes between runs; everything else comes from
 config.json:
 
-    "grid":       every combination of these values is one run (dotted config keys)
+    "grid":       every combination of these values is one run (dotted config keys); a value can be a
+                  whole section, e.g. "model.prior": [{"type": "standard_normal"}, {"type": "mog", "components": 10}]
     "overrides":  fixed changes for all runs of the sweep, e.g. {"training.num_epochs": 50}
-    "run_name":   folder name of a run, filled from its config, e.g. "{data.dataset}_d{model.latent_dim}_s{seed}"
+    "run_name":   folder name of a run, filled from its config, e.g.
+                  "{model.prior.type}_{data.dataset}_d{model.latent_dim}_s{seed}"
     "output_dir": where the run folders go (relative to this folder)
     "analysis":   settings of the hole analysis (analysis/holes.py) that runs after training:
                   {"checkpoint": "best", "m": 20000, "seed": 0, "checks": "quick"}; "checks": "full" adds
@@ -32,7 +34,8 @@ interpolation.png) is newer than the checkpoint; a checkpoint that changed later
 analysed again.
 
 After every run, <output_dir>/sweep_summary.csv is rewritten with the state of all runs and, for the
-analysed ones, hole rate, mismatch (equation (3)), leave-one-out mismatch, I / log N and average KL:
+analysed ones, hole rate, mismatch (equation (3)), leave-one-out mismatch, I / log N, average KL and
+the GMM mismatch (population aggregate posterior, analysis/gmm_mismatch.py):
 one row per model, the table behind the HR-vs-mismatch plot.
 """
 
@@ -55,13 +58,15 @@ sys.path.insert(0, str(HERE / "analysis"))
 from holes import run_hole_analysis  # noqa: E402  (analysis/ is not a package)
 from test import run_visual_analysis  # noqa: E402
 
-ANALYSIS_DEFAULTS = {"checkpoint": "best", "m": 20000, "seed": 0, "checks": "quick", "plots": True}
+ANALYSIS_DEFAULTS = {"checkpoint": "best", "m": 20000, "seed": 0, "checks": "quick", "plots": True,
+                     "gmm_components": [1, 5, 10, 25, 50, 100, 200]}  # [] skips the GMM mismatch
 # columns of sweep_summary.csv taken from holes.json -> results
 RESULT_COLUMNS = {
 	"hole_rate": "hole_rate_mc", "hole_rate_se": "hole_rate_mc_se",
 	"mismatch": "mismatch_kl", "mismatch_se": "mismatch_kl_se",
 	"mismatch_loo": "mismatch_kl_leave_one_out", "mi_over_log_n": "mi_over_log_n",
 	"average_kl": "average_kl_mc", "mutual_information": "mutual_information",
+	"mismatch_gmm": "mismatch_kl_gmm", "mismatch_gmm_se": "mismatch_kl_gmm_se", "gmm_components": "gmm_components",
 }
 
 
@@ -177,10 +182,19 @@ def analyze(run: dict, settings: dict, redo: bool = False) -> None:
 	      f"{', '.join(name for name, todo in parts.items() if todo)}")
 	start = time.time()
 	if parts["holes"]:
-		run_hole_analysis(checkpoint, m=settings["m"], seed=settings["seed"], checks=settings["checks"])
+		run_hole_analysis(checkpoint, m=settings["m"], seed=settings["seed"], checks=settings["checks"],
+		                  gmm_components=tuple(settings["gmm_components"]))
 	if parts.get("plots"):
 		run_visual_analysis(checkpoint)
 	print(f"=== analysis of {run['name']} finished in {(time.time() - start) / 60:.1f} min")
+
+
+def config_value(cfg: Config, key: str) -> str | int | float:
+	"""The value of a dotted config key for the summary table; a section (e.g. "model.prior") as compact JSON."""
+	value = cfg.model_dump(mode="json")
+	for part in key.split("."):
+		value = value[part]
+	return json.dumps(value, sort_keys=True, separators=(",", ":")) if isinstance(value, dict) else value
 
 
 def write_summary(runs: list[dict], sweep: dict, keys: list[str]) -> Path:
@@ -189,12 +203,13 @@ def write_summary(runs: list[dict], sweep: dict, keys: list[str]) -> Path:
 	with open(path, "w", newline="", encoding="utf-8") as f:
 		writer = csv.writer(f)
 		settings = analysis_settings(sweep)
-		writer.writerow(["name", *keys, "state", "epochs", "best_test_loss", "analysis", *RESULT_COLUMNS, "run_dir"])
+		writer.writerow(["name", "prior", *keys, "state", "epochs", "best_test_loss", "analysis", *RESULT_COLUMNS,
+		                 "run_dir"])
 		for run in runs:
 			state, epochs, best = run_state(run)
-			values = flatten(run["config"].model_dump(mode="json"))
 			results = analysis_results(run, settings)
-			writer.writerow([run["name"], *(values[key] for key in keys), state, epochs,
+			writer.writerow([run["name"], run["config"].model.prior.type,
+			                 *(config_value(run["config"], key) for key in keys), state, epochs,
 			                 "" if best is None else f"{best:.4f}", analysis_state(run, settings),
 			                 *(f"{results[field]:.6g}" if field in results else "" for field in RESULT_COLUMNS.values()),
 			                 run["run_dir"]])
@@ -202,16 +217,18 @@ def write_summary(runs: list[dict], sweep: dict, keys: list[str]) -> Path:
 
 
 def print_table(runs: list[dict], settings: dict) -> None:
-	print(f"{'run':<24} {'state':<15} {'epochs':>7} {'test loss':>10}  {'analysis':<8} {'HR':>7} {'mismatch':>9} "
-	      f"{'mm (LOO)':>9} {'I/logN':>7}")
+	width = max([24, *(len(run["name"]) for run in runs)])
+	print(f"{'run':<{width}} {'state':<15} {'epochs':>7} {'test loss':>10}  {'analysis':<8} {'HR':>7} {'mismatch':>9} "
+	      f"{'mm (LOO)':>9} {'I/logN':>7} {'mm (GMM)':>9}")
 	for run in runs:
 		state, epochs, best = run_state(run)
 		total = run["config"].training.num_epochs
 		r = analysis_results(run, settings)
 		cells = ([f"{r['hole_rate_mc']:.2%}", f"{r['mismatch_kl']:.3f}", f"{r['mismatch_kl_leave_one_out']:.3f}",
-		          f"{r['mi_over_log_n']:.2f}"] if r else ["-"] * 4)
-		print(f"{run['name']:<24} {state:<15} {f'{epochs}/{total}':>7} {'-' if best is None else f'{best:.4f}':>10}  "
-		      f"{analysis_state(run, settings):<8} {cells[0]:>7} {cells[1]:>9} {cells[2]:>9} {cells[3]:>7}")
+		          f"{r['mi_over_log_n']:.2f}", f"{r['mismatch_kl_gmm']:.3f}" if "mismatch_kl_gmm" in r else "-"]
+		         if r else ["-"] * 5)
+		print(f"{run['name']:<{width}} {state:<15} {f'{epochs}/{total}':>7} {'-' if best is None else f'{best:.4f}':>10}  "
+		      f"{analysis_state(run, settings):<8} {cells[0]:>7} {cells[1]:>9} {cells[2]:>9} {cells[3]:>7} {cells[4]:>9}")
 		for key, (saved, current) in config_difference(run).items():
 			print(f"    {key}: saved {saved!r}, now {current!r}")
 

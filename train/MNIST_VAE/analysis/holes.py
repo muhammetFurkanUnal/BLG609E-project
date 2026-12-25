@@ -48,8 +48,16 @@ Secondary quantities (for interpretation, not the primary result):
     I / log N                close to 1 means that small-scale part dominates (expected for large d)
     held-out decomposition   average KL, mismatch and I with q built from the test set instead
 
+GMM mismatch (gmm_mismatch.py): when I / log N is close to 1 (d = 16) the exact mismatch above is
+average KL - log N and no longer depends on the shape of the encoded data. mismatch_kl_gmm estimates
+the mismatch of the smooth (population) aggregate posterior instead: a full-covariance Gaussian
+mixture is fitted to samples of q_N and evaluated on samples from the test posteriors. It is a lower
+bound and is computed for every dimension, so it can be compared with the exact estimate in 2D.
+
 The prior is a parameter: any object with .sample((M,)) and .log_prob(z) works (standard normal,
-Student-t, mixture of Gaussians, VampPrior ...).
+Student-t, mixture of Gaussians, VampPrior ...). run_hole_analysis uses the prior the model was trained
+with (model.prior.distribution(), with the learned parameters of the checkpoint); the synthetic sanity
+checks always use N(0, I), because they test the estimators, not the model.
 """
 
 import argparse
@@ -74,6 +82,8 @@ from torch.distributions import Distribution, Independent, Normal
 from config import Config, load_test_config
 from dataset import build_dataset
 from model import MNIST_VAE
+from gmm_mismatch import DEFAULT_COMPONENTS, gmm_mismatch
+from priors import ChunkedLogProb
 from test import analysis_dir, encode_dataset, resolve
 
 LOG_2PI = math.log(2 * math.pi)
@@ -84,11 +94,21 @@ LOG_2PI = math.log(2 * math.pi)
 # --------------------------------------------------------------------------- #
 
 def standard_normal_prior(dim: int) -> Distribution:
-	"""The prior of this VAE, p(z) = N(0, I), as an object with .sample and .log_prob.
-
-	The training code has no such object: the prior only appears inside the closed-form KL.
-	"""
+	"""p(z) = N(0, I), as an object with .sample and .log_prob. Used by the synthetic sanity checks, which
+	test the estimators on codes of known shape (independent of the prior the model was trained with)."""
 	return Independent(Normal(torch.zeros(dim), torch.ones(dim)), 1)
+
+
+@torch.no_grad()
+def covering_half_width(prior: Distribution, minimum: float, mass: float = 0.999, seed: int = 0,
+                        samples: int = 200_000) -> float:
+	"""Half width w of a cube [-w, w]^d that holds at least `mass` of the prior (at least `minimum`).
+
+	Estimated from prior samples: the `mass` quantile of max_j |z_j|, rounded up to a whole number.
+	Heavy-tailed or shifted priors (Student-t, a mixture) get a wider grid than N(0, I).
+	"""
+	z = sample_prior(prior, samples, seed)
+	return max(minimum, math.ceil(torch.quantile(z.abs().amax(1), mass).item()))
 
 
 @torch.no_grad()
@@ -466,7 +486,7 @@ def sanity_checks(prior: Distribution, mu_a, logvar_a, mu_b, logvar_b, results: 
 
 	# 2) synthetic ring with a known hole
 	dim = mu_a.shape[1]
-	synthetic = check_synthetic(prior, 10000, seed, 20000, {2: 200, 3: 60}.get(dim, 0))
+	synthetic = check_synthetic(standard_normal_prior(dim), 10000, seed, 20000, {2: 200, 3: 60}.get(dim, 0))
 	checks["synthetic"] = synthetic
 	ring, cloud = synthetic["ring"], synthetic["gaussian"]
 	grid = lambda r: f", {r['hole_rate_grid']:.1%} (grid)" if "hole_rate_grid" in r else ""
@@ -675,6 +695,10 @@ def print_summary(results: dict) -> None:
 	print(f"secondary: leave-one-out mismatch = {r['mismatch_kl_leave_one_out']:.3f} +- "
 	      f"{r['mismatch_kl_leave_one_out_se']:.3f} (own component removed; difference "
 	      f"{r['mismatch_kl'] - r['mismatch_kl_leave_one_out']:+.3f} = small-scale part)")
+	if "mismatch_kl_gmm" in r:
+		edge = " (largest K tried: more components might raise it)" if r["gmm_at_largest_k"] else ""
+		print(f"GMM mismatch KL(q || p) = {r['mismatch_kl_gmm']:.3f} +- {r['mismatch_kl_gmm_se']:.3f} "
+		      f"(lower bound, K = {r['gmm_components']}{edge})   <- population aggregate posterior")
 	if "heldout" in r:
 		h = r["heldout"]
 		print(f"secondary: equation (3) on the {h['set']} set (N = {h['n_images']}): average KL {h['average_kl_mc']:.3f}, "
@@ -708,12 +732,14 @@ def load_checkpoint(checkpoint: Path) -> tuple[MNIST_VAE, Config]:
 
 @torch.no_grad()
 def run_hole_analysis(checkpoint: Path, m: int = 20000, seed: int = 0, quantile: float = 0.01,
-                      grid_points: int | None = None, grid_half_width: float = 6.0, checks: str = "full") -> dict:
+                      grid_points: int | None = None, grid_half_width: float = 6.0, checks: str = "full",
+                      gmm_components: tuple[int, ...] | None = DEFAULT_COMPONENTS) -> dict:
 	"""The whole analysis of one checkpoint: writes holes.json, holes.log and the figures into
 	outputs/<run>/analysis/<best|last>/holes/ and returns the report (the content of holes.json).
 
 	checks: "full" (all sanity checks), "quick" (without the slow stability check) or "none".
 	grid_points: grid cells per axis, None = 400 in 2D, 60 in 3D (no grid above 3D).
+	gmm_components: the numbers of mixture components tried for the GMM mismatch; None or () skips it.
 	"""
 	if checks not in ("full", "quick", "none"):
 		raise ValueError(f"checks must be full, quick or none, got {checks!r}")
@@ -739,13 +765,24 @@ def run_hole_analysis(checkpoint: Path, m: int = 20000, seed: int = 0, quantile:
 		mu_train, logvar_train = train["codes"], train["logvar"]  # posterior means and log-variances, (N, latent_dim)
 		mu, logvar = test["codes"], test["logvar"]
 		print(f"encoded {len(mu_train)} training images (q_hat) and {len(mu)} test images (tau)")
-		prior = standard_normal_prior(dims)
+		# the prior the model was trained with (learned parameters from the checkpoint), as a torch distribution
+		prior = ChunkedLogProb(model.prior.distribution())  # log_prob in chunks: a 500-component mixture is large
+		prior_cfg = cfg.model.prior
+		closed_form_kl = prior_cfg.type == "standard_normal"  # equation (2) exists for N(0, I) only
+		if grid_points:
+			grid_half_width = covering_half_width(prior, grid_half_width, seed=seed)
+		print(f"prior: {prior_cfg.model_dump()} | grid [-{grid_half_width:g}, {grid_half_width:g}]^{dims}")
 
 		results, artifacts = analyze_holes(
 			prior, mu_train, logvar_train, mu, logvar, m=m, seed=seed, quantile=quantile,
-			grid_points=grid_points, grid_half_width=grid_half_width, closed_form_kl=True,
-			prior_name="standard_normal", set_names=("train", "test"), heldout_decomposition=True)
-		results.update({"dataset": cfg.data.dataset, "latent_dim": dims, "model_seed": cfg.seed})
+			grid_points=grid_points, grid_half_width=grid_half_width, closed_form_kl=closed_form_kl,
+			prior_name=prior_cfg.type, set_names=("train", "test"), heldout_decomposition=True)
+		results.update({"dataset": cfg.data.dataset, "latent_dim": dims, "model_seed": cfg.seed,
+		                "prior_config": prior_cfg.model_dump(), "likelihood": cfg.model.likelihood})
+		if gmm_components:
+			print(f"GMM mismatch: fitting K in {list(gmm_components)} to the training codes")
+			results.update(gmm_mismatch(prior, mu_train, logvar_train, mu, logvar,
+			                            components=tuple(gmm_components), seed=seed))
 		print_summary(results)
 
 		report = {"checkpoint": str(checkpoint), "checks": checks, "results": results}
@@ -756,10 +793,16 @@ def run_hole_analysis(checkpoint: Path, m: int = 20000, seed: int = 0, quantile:
 		json_path = out_dir / "holes.json"
 		json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 		figures = []
+		if dims in (2, 3):
+			# show the data codes and the bulk of the prior: at least the old fixed range, at most the grid
+			half = max(5.0 if dims == 2 else 4.0, math.ceil(max(
+				torch.quantile(mu.abs().amax(1), 0.995).item(),
+				torch.quantile(artifacts["prior_samples"].abs().amax(1), 0.99).item())))
+			half = min(half, grid_half_width)
 		if dims == 2:
-			figures = [plot_holes(results, artifacts, mu, out_dir / "holes.png")]
+			figures = [plot_holes(results, artifacts, mu, out_dir / "holes.png", plot_half_width=half)]
 		elif dims == 3:
-			figures = [plot_holes_slices(results, artifacts, mu, out_dir / "holes.png"),
+			figures = [plot_holes_slices(results, artifacts, mu, out_dir / "holes.png", plot_half_width=half),
 			           save_holes_3d(results, artifacts, mu, out_dir / "holes_3d.html")]
 		print(f"\nsaved {json_path}")
 		for path in figures:
@@ -780,6 +823,8 @@ def parse_args() -> argparse.Namespace:
 	parser.add_argument("--checks", choices=("full", "quick", "none"), default="full",
 	                    help="sanity checks: full, quick (without the slow stability check) or none")
 	parser.add_argument("--no-checks", action="store_true", help="same as --checks none")
+	parser.add_argument("--gmm-components", default=",".join(map(str, DEFAULT_COMPONENTS)),
+	                    help="comma-separated numbers of components for the GMM mismatch, or 'none' to skip it")
 	return parser.parse_args()
 
 
@@ -787,7 +832,15 @@ def main() -> None:
 	args = parse_args()
 	checkpoint = resolve(args.checkpoint) if args.checkpoint else resolve(load_test_config().checkpoint_path)
 	run_hole_analysis(checkpoint, m=args.m, seed=args.seed, quantile=args.quantile, grid_points=args.grid_points,
-	                  grid_half_width=args.grid_half_width, checks="none" if args.no_checks else args.checks)
+	                  grid_half_width=args.grid_half_width, checks="none" if args.no_checks else args.checks,
+	                  gmm_components=parse_components(args.gmm_components))
+
+
+def parse_components(text: str) -> tuple[int, ...]:
+	"""'1,5,10' -> (1, 5, 10); 'none' or '' -> ()."""
+	if text.strip().lower() in ("", "none"):
+		return ()
+	return tuple(int(k) for k in text.split(","))
 
 
 if __name__ == "__main__":

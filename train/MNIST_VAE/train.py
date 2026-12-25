@@ -12,7 +12,7 @@ From other code (e.g. run_sweep.py, which trains a whole grid of configurations)
 All settings are in config.json (next to this file). Relative paths in it are resolved next to
 this file, so the script also works from another directory. Every run gets its own folder:
 
-    outputs/vae_<dataset>_<latent_dim>d_<time>/       (or the run_dir given to train())
+    outputs/vae_<prior>_<dataset>_<latent_dim>d_<time>/   (or the run_dir given to train())
         config.json     the settings of this run
         train.log       the console log
         checkpoints/    last.pt (after every epoch, used to resume) and best.pt (lowest test loss)
@@ -21,6 +21,10 @@ this file, so the script also works from another directory. Every run gets its o
 To continue an interrupted run, set "output.resume_from" in config.json to its
 checkpoints/last.pt and run again. train(cfg, run_dir) does this by itself: if run_dir already
 holds checkpoints/last.pt, the run continues from there.
+
+The logged loss is the negative ELBO per image (reconstruction + KL, see model.py), always with
+the full KL term: during the KL warm-up the optimizer minimises reconstruction + beta * KL, but
+the logged loss and the choice of best.pt use beta = 1, so they are comparable across epochs.
 
 Accuracy is binarized pixel accuracy: a pixel is correct when the reconstruction and the input
 are on the same side of 0.5. It measures the reconstruction, not digit recognition.
@@ -39,7 +43,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from config import Config, get_config
 from dataset import build_dataset
-from model import MNIST_VAE, loss_function
+from model import MNIST_VAE
 
 HERE = Path(__file__).resolve().parent
 logger = logging.getLogger("train")
@@ -84,27 +88,42 @@ def pixel_accuracy(logits: torch.Tensor, x: torch.Tensor) -> float:
 	return (predicted == target).float().mean().item()
 
 
-def run_epoch(model, loader, device, optimizer=None) -> dict[str, float]:
+def kl_weight(cfg: Config, epoch: int, step: int, steps_per_epoch: int) -> float:
+	"""beta of the linear KL warm-up: 0 -> 1 over the first cfg.training.kl_warmup_epochs epochs (step by step).
+
+	It only depends on the position in the training, so a resumed run continues the same schedule.
+	"""
+	warmup = cfg.training.kl_warmup_epochs
+	if warmup <= 0:
+		return 1.0
+	return min(1.0, (epoch * steps_per_epoch + step) / (warmup * steps_per_epoch))
+
+
+def run_epoch(model, loader, device, cfg: Config, epoch: int, optimizer=None) -> dict[str, float]:
 	"""One pass over the data. Trains if an optimizer is given, otherwise only evaluates.
 
-	Returns the mean loss (reconstruction + KL), the KL term and the pixel accuracy per image.
+	Returns per image: "loss" (the negative ELBO, beta = 1, also during the warm-up), "reconstruction",
+	"kl", "acc" (pixel accuracy) and "beta" (the mean KL weight of the epoch, 1 when evaluating).
 	"""
 	training = optimizer is not None
 	model.train(training)
-	sums = {"loss": 0.0, "kl": 0.0, "acc": 0.0}
+	sums = {"loss": 0.0, "reconstruction": 0.0, "kl": 0.0, "acc": 0.0, "beta": 0.0}
 	count = 0
 	with torch.set_grad_enabled(training):
-		for x, _ in loader:
+		for step, (x, _) in enumerate(loader):
 			x = x.to(device)
-			logits, mu, logvar = model(x)
-			loss, _, kl = loss_function(logits, x, mu, logvar)
+			beta = kl_weight(cfg, epoch, step, len(loader)) if training else 1.0
+			out = model.loss(x, beta=beta, kl_samples=cfg.training.kl_samples)
 			if training:
 				optimizer.zero_grad()
-				loss.backward()
+				out["objective"].backward()
+				if cfg.training.grad_clip_norm is not None:
+					torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.training.grad_clip_norm)
 				optimizer.step()
-			sums["loss"] += loss.item() * len(x)
-			sums["kl"] += kl.item() * len(x)
-			sums["acc"] += pixel_accuracy(logits, x) * len(x)
+			for key in ("loss", "reconstruction", "kl"):
+				sums[key] += out[key].item() * len(x)
+			sums["acc"] += pixel_accuracy(out["logits"], x) * len(x)
+			sums["beta"] += beta * len(x)
 			count += len(x)
 	return {key: total / count for key, total in sums.items()}
 
@@ -141,7 +160,7 @@ def train(cfg: Config, run_dir: Path | None = None) -> dict:
 		run_dir = resume_from.resolve().parent.parent  # .../<run>/checkpoints/last.pt -> .../<run>
 	else:
 		run_dir = resolve(cfg.output.output_dir) / (
-			f"vae_{cfg.data.dataset}_{cfg.model.latent_dim}d_{datetime.now():%Y%m%d-%H%M%S}")
+			f"vae_{cfg.model.prior.type}_{cfg.data.dataset}_{cfg.model.latent_dim}d_{datetime.now():%Y%m%d-%H%M%S}")
 	checkpoint_dir = run_dir / "checkpoints"
 	checkpoint_dir.mkdir(parents=True, exist_ok=True)
 	setup_logging(run_dir / "train.log", append=resume_from is not None)
@@ -155,8 +174,19 @@ def train(cfg: Config, run_dir: Path | None = None) -> dict:
 	logger.info("run dir: %s | device: %s | dataset: %s | latent_dim: %d | seed: %d",
 	            run_dir, device, cfg.data.dataset, cfg.model.latent_dim, cfg.seed)
 
-	model = MNIST_VAE(cfg).to(device)
+	data_dir = resolve(cfg.data.data_dir)
+	train_set = build_dataset(data_dir, train=True, dataset=cfg.data.dataset)
+	test_set = build_dataset(data_dir, train=False, dataset=cfg.data.dataset)
+
+	model = MNIST_VAE(cfg)
+	if cfg.model.prior.type == "vamp" and cfg.model.prior.init == "train_images":
+		images = train_set.data.unsqueeze(1).float() / 255  # all training images, (N, 1, 28, 28) in [0, 1]
+		model.prior.initialize(images)
+	model.to(device)
 	optimizer = torch.optim.Adam(model.parameters(), lr=cfg.training.learning_rate)
+	logger.info("prior: %s | likelihood: %s | KL warm-up: %g epochs | KL samples: %d | grad clip: %s",
+	            cfg.model.prior.model_dump(), cfg.model.likelihood, cfg.training.kl_warmup_epochs,
+	            cfg.training.kl_samples, cfg.training.grad_clip_norm)
 
 	start_epoch, best_test_loss = 0, float("inf")
 	if resume_from:
@@ -166,31 +196,33 @@ def train(cfg: Config, run_dir: Path | None = None) -> dict:
 		start_epoch, best_test_loss = state["epoch"] + 1, state["best_test_loss"]
 		logger.info("resumed from %s (next epoch: %d)", resume_from, start_epoch + 1)
 
-	data_dir = resolve(cfg.data.data_dir)
-	train_loader = DataLoader(
-		build_dataset(data_dir, train=True, dataset=cfg.data.dataset), batch_size=cfg.training.batch_size,
-		shuffle=True, num_workers=cfg.data.num_workers,
-	)
-	test_loader = DataLoader(
-		build_dataset(data_dir, train=False, dataset=cfg.data.dataset), batch_size=cfg.training.batch_size,
-		shuffle=False, num_workers=cfg.data.num_workers,
-	)
+	train_loader = DataLoader(train_set, batch_size=cfg.training.batch_size, shuffle=True,
+	                          num_workers=cfg.data.num_workers)
+	test_loader = DataLoader(test_set, batch_size=cfg.training.batch_size, shuffle=False,
+	                         num_workers=cfg.data.num_workers)
 
 	writer = SummaryWriter(log_dir=str(run_dir / "tensorboard"))
 	try:
 		for epoch in range(start_epoch, cfg.training.num_epochs):
-			train_metrics = run_epoch(model, train_loader, device, optimizer)
-			test_metrics = run_epoch(model, test_loader, device)
+			train_metrics = run_epoch(model, train_loader, device, cfg, epoch, optimizer)
+			test_metrics = run_epoch(model, test_loader, device, cfg, epoch)
 
 			for split, metrics in (("train", train_metrics), ("test", test_metrics)):
-				writer.add_scalar(f"loss/{split}", metrics["loss"], epoch)
-				writer.add_scalar(f"acc/{split}", metrics["acc"], epoch)
-				writer.add_scalar(f"kl/{split}", metrics["kl"], epoch)
+				for key in ("loss", "reconstruction", "kl", "acc"):
+					writer.add_scalar(f"{key}/{split}", metrics[key], epoch)
+			writer.add_scalar("beta", train_metrics["beta"], epoch)
+			extra = ""
+			if cfg.model.likelihood == "gaussian":
+				sigma_x = model.log_sigma_x().exp().item()
+				writer.add_scalar("sigma_x", sigma_x, epoch)
+				extra += f" | sigma_x {sigma_x:.4f}"
+			if model.prior.describe():
+				extra += f" | {model.prior.describe()}"
 			logger.info(
-				"epoch %d/%d | train loss %.4f kl %.4f acc %.4f | test loss %.4f kl %.4f acc %.4f",
-				epoch + 1, cfg.training.num_epochs,
+				"epoch %d/%d | beta %.2f | train loss %.4f kl %.4f acc %.4f | test loss %.4f kl %.4f acc %.4f%s",
+				epoch + 1, cfg.training.num_epochs, train_metrics["beta"],
 				train_metrics["loss"], train_metrics["kl"], train_metrics["acc"],
-				test_metrics["loss"], test_metrics["kl"], test_metrics["acc"],
+				test_metrics["loss"], test_metrics["kl"], test_metrics["acc"], extra,
 			)
 
 			is_best = test_metrics["loss"] < best_test_loss

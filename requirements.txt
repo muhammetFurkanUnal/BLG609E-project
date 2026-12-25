@@ -1,0 +1,10 @@
+# Python 3.14; torch runs on Apple MPS, CUDA or the CPU
+torch==2.15.0
+torchvision==0.29.2
+numpy==2.5.5
+scipy==1.18.1
+scikit-learn==1.10.0
+matplotlib==3.11.2
+plotly==7.2.0
+pydantic==2.14.4
+tensorboard==2.21.0

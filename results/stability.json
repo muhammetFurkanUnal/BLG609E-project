@@ -1,0 +1,254 @@
+[
+  {
+    "name": "standard_normal_fashion_mnist_d16_s1",
+    "M": [
+      {
+        "M": 1000,
+        "hole_rate_mean": 0.09339999999999998,
+        "hole_rate_std": 0.00902521719708426,
+        "mismatch_mean": 25.946733474731445,
+        "mismatch_std": 0.16946378350257874
+      },
+      {
+        "M": 5000,
+        "hole_rate_mean": 0.09340000000000001,
+        "hole_rate_std": 0.004006310811181463,
+        "mismatch_mean": 25.946735382080078,
+        "mismatch_std": 0.06606835126876831
+      },
+      {
+        "M": 20000,
+        "hole_rate_mean": 0.0934,
+        "hole_rate_std": 0.0004911720676097149,
+        "mismatch_mean": 25.946731567382812,
+        "mismatch_std": 0.030691206455230713
+      }
+    ],
+    "N": [
+      {
+        "N_prime": 1000,
+        "hole_rate_mean": 0.0198,
+        "hole_rate_std": 0.0023643180835073766,
+        "mismatch_mean": 30.171470006306965,
+        "mismatch_std": 0.14619029866714559
+      },
+      {
+        "N_prime": 5000,
+        "hole_rate_mean": 0.042633333333333336,
+        "hole_rate_std": 0.007651361534611558,
+        "mismatch_mean": 28.425053278605144,
+        "mismatch_std": 0.04740014414232776
+      },
+      {
+        "N_prime": 10000,
+        "hole_rate_mean": 0.056100000000000004,
+        "hole_rate_std": 0.005367494760127856,
+        "mismatch_mean": 27.731217702229817,
+        "mismatch_std": 0.03261261007374136
+      },
+      {
+        "N_prime": 30000,
+        "hole_rate_mean": 0.07596666666666667,
+        "hole_rate_std": 0.0016623276853055568,
+        "mismatch_mean": 26.601504643758137,
+        "mismatch_std": 0.05199227928448527
+      },
+      {
+        "N_prime": 60000,
+        "hole_rate_mean": 0.0928,
+        "hole_rate_std": 0.004063249930782008,
+        "mismatch_mean": 25.911892573038738,
+        "mismatch_std": 0.09523151982847121
+      }
+    ]
+  },
+  {
+    "name": "standard_normal_fashion_mnist_d2_s1",
+    "M": [
+      {
+        "M": 1000,
+        "hole_rate_mean": 0.07157,
+        "hole_rate_std": 0.008394629115082928,
+        "mismatch_mean": 0.6541407704353333,
+        "mismatch_std": 0.03589906170964241
+      },
+      {
+        "M": 5000,
+        "hole_rate_mean": 0.07157,
+        "hole_rate_std": 0.0036885455698761047,
+        "mismatch_mean": 0.654140830039978,
+        "mismatch_std": 0.017183536663651466
+      },
+      {
+        "M": 20000,
+        "hole_rate_mean": 0.07157,
+        "hole_rate_std": 0.0012789644248375285,
+        "mismatch_mean": 0.654140830039978,
+        "mismatch_std": 0.006455134600400925
+      }
+    ],
+    "N": [
+      {
+        "N_prime": 1000,
+        "hole_rate_mean": 0.06283333333333334,
+        "hole_rate_std": 0.007143061901827069,
+        "mismatch_mean": 2.311278820037842,
+        "mismatch_std": 0.060602916453985904
+      },
+      {
+        "N_prime": 5000,
+        "hole_rate_mean": 0.06833333333333334,
+        "hole_rate_std": 0.004994330118577798,
+        "mismatch_mean": 1.2467029094696045,
+        "mismatch_std": 0.01018995954548886
+      },
+      {
+        "N_prime": 10000,
+        "hole_rate_mean": 0.07273333333333333,
+        "hole_rate_std": 0.008923190759662901,
+        "mismatch_mean": 0.9901513457298279,
+        "mismatch_std": 0.03586413767743413
+      },
+      {
+        "N_prime": 30000,
+        "hole_rate_mean": 0.07243333333333334,
+        "hole_rate_std": 0.0033020195840323787,
+        "mismatch_mean": 0.7432456612586975,
+        "mismatch_std": 0.011378798397100024
+      },
+      {
+        "N_prime": 60000,
+        "hole_rate_mean": 0.07313333333333333,
+        "hole_rate_std": 0.0021455380055672136,
+        "mismatch_mean": 0.6544294357299805,
+        "mismatch_std": 0.003476547000662496
+      }
+    ]
+  },
+  {
+    "name": "standard_normal_mnist_d16_s1",
+    "M": [
+      {
+        "M": 1000,
+        "hole_rate_mean": 0.16700999999999994,
+        "hole_rate_std": 0.01177696347480405,
+        "mismatch_mean": 40.949249267578125,
+        "mismatch_std": 0.1583913415670395
+      },
+      {
+        "M": 5000,
+        "hole_rate_mean": 0.16700999999999996,
+        "hole_rate_std": 0.005470100547521956,
+        "mismatch_mean": 40.949249267578125,
+        "mismatch_std": 0.06698545068502426
+      },
+      {
+        "M": 20000,
+        "hole_rate_mean": 0.16700999999999996,
+        "hole_rate_std": 0.0023028243528328447,
+        "mismatch_mean": 40.949249267578125,
+        "mismatch_std": 0.022164737805724144
+      }
+    ],
+    "N": [
+      {
+        "N_prime": 1000,
+        "hole_rate_mean": 0.04313333333333333,
+        "hole_rate_std": 0.005713434460404121,
+        "mismatch_mean": 44.856466929117836,
+        "mismatch_std": 0.15799163151053033
+      },
+      {
+        "N_prime": 5000,
+        "hole_rate_mean": 0.08923333333333333,
+        "hole_rate_std": 0.005132575701666104,
+        "mismatch_mean": 43.381510416666664,
+        "mismatch_std": 0.030590524593384245
+      },
+      {
+        "N_prime": 10000,
+        "hole_rate_mean": 0.11643333333333333,
+        "hole_rate_std": 0.005619905100029121,
+        "mismatch_mean": 42.73284657796224,
+        "mismatch_std": 0.021129107235472826
+      },
+      {
+        "N_prime": 30000,
+        "hole_rate_mean": 0.14883333333333335,
+        "hole_rate_std": 0.004500370355130048,
+        "mismatch_mean": 41.625431060791016,
+        "mismatch_std": 0.08614231411527801
+      },
+      {
+        "N_prime": 60000,
+        "hole_rate_mean": 0.16516666666666666,
+        "hole_rate_std": 0.0017785762095938811,
+        "mismatch_mean": 40.991616566975914,
+        "mismatch_std": 0.05440853810223792
+      }
+    ]
+  },
+  {
+    "name": "standard_normal_mnist_d2_s1",
+    "M": [
+      {
+        "M": 1000,
+        "hole_rate_mean": 0.03441,
+        "hole_rate_std": 0.005027389627296304,
+        "mismatch_mean": 0.6976948380470276,
+        "mismatch_std": 0.0476374514400959
+      },
+      {
+        "M": 5000,
+        "hole_rate_mean": 0.034409999999999996,
+        "hole_rate_std": 0.0021951861208706555,
+        "mismatch_mean": 0.6976947784423828,
+        "mismatch_std": 0.02610878087580204
+      },
+      {
+        "M": 20000,
+        "hole_rate_mean": 0.03441,
+        "hole_rate_std": 0.0009023580220732775,
+        "mismatch_mean": 0.6976947784423828,
+        "mismatch_std": 0.014631125144660473
+      }
+    ],
+    "N": [
+      {
+        "N_prime": 1000,
+        "hole_rate_mean": 0.045033333333333335,
+        "hole_rate_std": 0.011829764720117361,
+        "mismatch_mean": 2.2604671319325766,
+        "mismatch_std": 0.0009731568071897925
+      },
+      {
+        "N_prime": 5000,
+        "hole_rate_mean": 0.050166666666666665,
+        "hole_rate_std": 0.01399476092447932,
+        "mismatch_mean": 1.2553974390029907,
+        "mismatch_std": 0.0185582146290444
+      },
+      {
+        "N_prime": 10000,
+        "hole_rate_mean": 0.04883333333333334,
+        "hole_rate_std": 0.006211548384528076,
+        "mismatch_mean": 0.9992679556210836,
+        "mismatch_std": 0.013115854748461636
+      },
+      {
+        "N_prime": 30000,
+        "hole_rate_mean": 0.045433333333333326,
+        "hole_rate_std": 0.0029263173671584828,
+        "mismatch_mean": 0.7733059724171957,
+        "mismatch_std": 0.02112014598445761
+      },
+      {
+        "N_prime": 60000,
+        "hole_rate_mean": 0.03516666666666667,
+        "hole_rate_std": 0.0010016652800877823,
+        "mismatch_mean": 0.6961908340454102,
+        "mismatch_std": 0.026402780573380472
+      }
+    ]
+  }
+]
